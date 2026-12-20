@@ -1,4 +1,4 @@
-# Platform Spoof — 0.1.0 (experimental)
+# Platform Spoof — 0.1.1 (experimental)
 
 Plugin experimental para Unbound em React Native, destinado ao Discord no iOS.
 
