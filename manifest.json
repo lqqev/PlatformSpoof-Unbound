@@ -8,10 +8,10 @@
 			"id": "641266820187160576"
 		}
 	],
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"main": "index.js",
 	"icon": "MonitorIcon",
 	"locales": {
-		"pt-BR": "4081e5812a90648f258a85fe03cffbed7b0001d05415f7d4035e693ecde00181"
+		"pt-BR": "a84e86d48fa7ff44db2f6ce864b81915faccd7d49e153c8d489dc54da8e3f5ce"
 	}
 }
