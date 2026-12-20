@@ -1,0 +1,17 @@
+{
+	"id": "lq.platform-spoof",
+	"name": "Platform Spoof",
+	"description": "Choose the platform reported by your Discord Gateway session.",
+	"authors": [
+		{
+			"name": "k1ng_op (original concept)",
+			"id": "641266820187160576"
+		}
+	],
+	"version": "0.1.0",
+	"main": "index.js",
+	"icon": "MonitorIcon",
+	"locales": {
+		"pt-BR": "4081e5812a90648f258a85fe03cffbed7b0001d05415f7d4035e693ecde00181"
+	}
+}
