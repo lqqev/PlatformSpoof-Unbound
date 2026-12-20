@@ -1,26 +1,14 @@
-# Platform Spoof — 0.1.4 (experimental)
+# Platform Spoof 0.1.5 · Unbound iOS
 
-Plugin de presença para Unbound no Discord iOS, inspirado por [k1ng0p/PlatformSpoof](https://github.com/k1ng0p/PlatformSpoof).
+Esta versão remove o botão de renovação e não chama close ou connect. O modo inicial é diagnóstico. A plataforma selecionada só é aplicada se o usuário habilitar o teste experimental para o próximo IDENTIFY autenticado. O teste pode causar logout. A retomada RESUME não é alterada e pode manter o indicador Mobile. Nenhuma garantia de presença Desktop.
 
 ## Instalação
+Cole https://raw.githubusercontent.com/lqqev/PlatformSpoof-Unbound/main/manifest.json em Plugins > + > Install from URL. Confira a versão exibida. Evite versões anteriores que forçam reconexão.
 
-No Discord, abra Plugins > + > Install from URL e cole:
+## Diagnóstico
+O painel mostra até 16 linhas e permite compartilhar até 60 eventos locais com tempo em milissegundos desde START. LOGOUT ou AUTH_LOST registram perda de login, sem determinar o motivo. CLOSE registra apenas o código numérico quando o transporte está acessível. NO_CLOSE_WATCH indica que esse código pode faltar. IDENTIFY_DESKTOP indica alteração local. RESUME_SENT registra tentativa de retomada. CONNECTION_RESUMED depende de o aplicativo emitir esse evento. Eventos de conexões diferentes podem se sobrepor. O registro não inclui tokens, identificadores, motivos de fechamento, URLs ou conteúdo de mensagens. O compartilhamento é manual. Limpar log apaga o histórico local do plugin. A versão anterior não gravava o histórico.
 
-https://raw.githubusercontent.com/lqqev/PlatformSpoof-Unbound/main/manifest.json
+## Build
+Código-fonte no ZIP v0.1.5. Com Bun instalado, execute npm ci --legacy-peer-deps, npm run build, npm test, npm run check e npx tsc --noEmit. Hospede dist/ com i18n/. Testes com simulações, sem validação no aparelho real.
 
-Ative o plugin; Desktop é o padrão. Para mudar o modo, use as configurações do plugin e toque em Renovar conexão uma vez.
-
-## Alterações de segurança da versão 0.1.4
-
-- Restaura os três campos de plataforma (os, browser e device) do modo Desktop da v0.1.1, somente no IDENTIFY (opcode 2).
-- Reconexão manual com confirmação e intervalo de 30 segundos. Pode interromper chamadas ou exigir novo login. Só tenta fechar o WebSocket público do Gateway quando reconhecido. Não altera sessionId, seq, token, status, chats ou outros pacotes. O painel exibe se um IDENTIFY foi alterado, se houve tentativa de RESUME ou se o Gateway não foi localizado.
-- Se perceber uma transição de autenticado para desautenticado, muda a configuração persistente para Mobile.
-- Se o Discord continuar voltando à tela de login, desative o plugin e use a identidade original. A alteração de presença é experimental e o servidor pode rejeitar a identificação. Como a v0.1.1 causava logout, a versão 0.1.4 deve ser testada com cautela. Não é possível garantir a estabilidade.
-
-## Validação
-
-O bundle JS e Hermes (bytecode 98) foi compilado e nove testes passaram, incluindo o bundle real, status e outras mensagens preservadas, ausência de reconexões forçadas e fallback em perda de autenticação simulada. O comportamento real no iPhone ainda precisa ser verificado.
-
-Para reconstruir: instale Bun, execute `npm ci --legacy-peer-deps`, `npm run build`, `npm test`, `npm run check` e `npx tsc --noEmit`. Hospede a pasta dist completa, inclusive i18n.
-
-Projeto experimental independente, sem afiliação ao Discord ou Unbound. Modificações não oficiais podem violar os termos do Discord. Fonte completa no ZIP e licença no repositório. Referência do SDK: https://github.com/marioparaschiv/unbound.
+Referências: https://github.com/k1ng0p/PlatformSpoof e https://github.com/marioparaschiv/unbound. Plugin experimental independente. Alterações de cliente podem violar os termos do Discord.
