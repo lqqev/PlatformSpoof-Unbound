@@ -1,4 +1,4 @@
-# Platform Spoof — 0.1.2 (experimental)
+# Platform Spoof — 0.1.3 (experimental)
 
 Plugin de presença para Unbound no Discord iOS, inspirado por [k1ng0p/PlatformSpoof](https://github.com/k1ng0p/PlatformSpoof).
 
@@ -10,12 +10,12 @@ https://raw.githubusercontent.com/lqqev/PlatformSpoof-Unbound/main/manifest.json
 
 Ative o plugin; Desktop é o padrão. Para mudar o modo, use as configurações do plugin e feche completamente/reabra o Discord.
 
-## Alterações de segurança da versão 0.1.2
+## Alterações de segurança da versão 0.1.3
 
-- Modifica somente a propriedade browser do IDENTIFY (opcode 2), preservando OS, device e todos os outros campos.
-- Não força reconexão, não altera sessionId, seq, token, status, chats ou outros pacotes.
+- Restaura os três campos de plataforma (os, browser e device) do modo Desktop da v0.1.1, somente no IDENTIFY (opcode 2).
+- Não força reconexão, não altera sessionId, seq, token, status, chats ou outros pacotes. O painel exibe se um IDENTIFY foi alterado, se houve RESUME ou se o Gateway não foi localizado.
 - Se perceber uma transição de autenticado para desautenticado, muda a configuração persistente para Mobile.
-- Se o Discord continuar voltando à tela de login, desative o plugin e use a identidade original. A alteração de presença é experimental e o servidor pode rejeitar a identificação. Não é possível garantir a estabilidade.
+- Se o Discord continuar voltando à tela de login, desative o plugin e use a identidade original. A alteração de presença é experimental e o servidor pode rejeitar a identificação. Como a v0.1.1 causava logout, a versão 0.1.3 deve ser testada com cautela. Não é possível garantir a estabilidade.
 
 ## Validação
 
