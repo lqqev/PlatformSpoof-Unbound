@@ -64,59 +64,111 @@ export function sessionPlatform(socket, sessions) {
   return 'unknown';
 }
 
+export function packetOpcode(args) {
+  if (typeof args[0] === 'number') return args[0];
+  const envelope = typeof args[0] === 'string' ? quietly(() => JSON.parse(args[0])) : args[0];
+  return record(envelope) ? envelope.op : undefined;
+}
+
+export function accountPlatforms(sessions) {
+  const all = quietly(() => sessions?.getSessions?.());
+  if (!all || typeof all !== 'object') return 'unknown';
+  const vals = all instanceof Map ? [...all.values()] : Object.entries(all).filter(([k])=>k!=='all'&&k!=='active').map(([,v])=>v);
+  const clients = [...new Set(vals.map(v=>v?.clientInfo?.client ?? v?.client_info?.client).filter(known))].sort();
+  return clients.join(', ') || 'unknown';
+}
+
 export function createPresence(api, settings, onStatus, clock = globalThis) {
-  let running = false, socket, patches = [], unsub = [], timer, pending = false, lastAttempt = null;
-  let lastStatus = '', authLost = false, seenAuth = false;
+  let running = false, socket, gateway, patches = [], unsub = [], timer, pending = false, lastAttempt = null, retryUntil = 0;
+  let lastStatus = 'inactive', authLost = false, seenAuth = false, gatewayUnpatch, source = 'none', lastSnapshot = '', lastAuth = null;
+  const logs = [];
+  const note = event => { logs.push(event); if(logs.length>28)logs.shift(); };
   const store = name => quietly(() => api.flux.getStore(name, { lazy: false }));
   const find = (name, options) => quietly(() => api.metro.findByFilePath(name, options));
   const choice = () => known(settings.device) ? settings.device : 'desktop';
   const authenticated = () => quietly(() => store('Authentication')?.isAuthenticated?.());
-  function status(s) { if (lastStatus !== s) { lastStatus = s; quietly(() => onStatus(s)); } }
+  const connection = () => {
+    const s = quietly(() => socket?.isSessionEstablished?.());
+    return typeof s === 'boolean' ? s : quietly(() => gateway?.isConnected?.());
+  };
+  function status(s) { if (lastStatus !== s) { lastStatus = s; note('STATUS '+s); quietly(() => onStatus(s)); } }
   const clear = list => { for (const fn of list.splice(0)) quietly(() => fn?.()); };
   function permitted() {
     const auth = authenticated();
+    if(auth !== lastAuth){ lastAuth = auth; note('AUTH '+(typeof auth==='boolean'?auth:'unknown')); }
     if (auth === true) seenAuth = true;
     if (auth === false && seenAuth) { authLost = true; pending = false; }
     return auth !== false && !authLost;
   }
-  function attach(next) {
-    if (!next || next === socket || typeof next.isSessionEstablished !== 'function' || (typeof next.send !== 'function' && typeof next._doIdentify !== 'function')) return;
-    clear(patches); socket = next;
+  const isGateway = next => !!next && (typeof next.send === 'function' || typeof next._doIdentify === 'function' || typeof next._doFastConnectIdentify === 'function');
+  function attach(next, from = 'gateway') {
+    if (!isGateway(next) || next === socket) return;
+    clear(patches); socket = next; source = from;
+    note('GATEWAY '+from);
     for (const method of ['_doIdentify','_doFastConnectIdentify']) {
       if (typeof next[method] !== 'function') continue;
       const remove = quietly(() => api.patcher.instead(next, method, ({original,args,this:self}) => {
+        note(method === '_doIdentify' ? 'IDENTIFY_METHOD' : 'FAST_IDENTIFY_METHOD');
         const properties = find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx', {interop:false,lazy:false})
           ?? quietly(() => api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false}));
         if (!running || !permitted() || choice() === 'mobile') return original.apply(self,args);
+        note(properties && typeof properties.getSuperProperties==='function' && typeof properties.extendSuperProperties==='function' ? 'SCOPED_PROPERTIES' : 'PROPERTIES_UNAVAILABLE');
         return identifyAs(properties, choice(), () => original.apply(self,args));
       }));
-      if (typeof remove === 'function') patches.push(remove);
+      if (typeof remove === 'function') {patches.push(remove);note('HOOK '+method);}
+      else note('HOOK_FAILED '+method);
     }
     if (typeof next.send === 'function') {
       const remove = quietly(() => api.patcher.before(next,'send',({args}) => {
-        if (!running || !permitted()) return;
-        return quietly(() => rewriteArguments(args, choice()));
+        if (!running) return;
+        const op = packetOpcode(args);
+        if (op===6) {note('RESUME (unchanged)');return;}
+        if (op!==2) return;
+        note('IDENTIFY_PACKET');
+        if (!permitted() || choice()==='mobile') {note('IDENTIFY_ORIGINAL');return;}
+        const nextArgs = quietly(() => rewriteArguments(args, choice()));
+        note(nextArgs ? 'IDENTIFY_LABEL '+choice() : 'IDENTIFY_UNCHANGED_OR_ALREADY_PATCHED');
+        return nextArgs;
       }));
-      if (typeof remove === 'function') patches.push(remove);
+      if (typeof remove === 'function') {patches.push(remove);note('HOOK send');}
+      else note('HOOK_FAILED send');
     }
   }
-  function discover() {
-    const gateway = store('GatewayConnection');
-    const fromStore = quietly(() => gateway?.getSocket?.());
-    const mod = find('modules/gateway/GatewaySocketSingleton.tsx',{lazy:false});
-    for (const candidate of [fromStore,mod?.socket,mod?.default?.socket,mod?.default,mod]) {
-      if (candidate && typeof candidate.isSessionEstablished === 'function' && (typeof candidate.send === 'function' || typeof candidate._doIdentify === 'function')) { attach(candidate); break; }
+  function trackGateway(value) {
+    if (!value || typeof value.getSocket !== 'function' || value === gateway) return;
+    quietly(()=>gatewayUnpatch?.());
+    gateway = value; note('GATEWAY_STORE');
+    gatewayUnpatch = quietly(()=>api.patcher.after(value,'getSocket',({result})=>{if(running)attach(result,'store');}));
+  }
+  function moduleSocket(mod) {
+    for (const candidate of [mod?.socket,mod?.default?.socket,mod?.default,mod]) {
+      if (isGateway(candidate) && (candidate === mod?.socket || candidate === mod?.default?.socket || typeof candidate.isSessionEstablished === 'function' || typeof candidate._doIdentify === 'function')) {
+        attach(candidate,'singleton');return true;
+      }
     }
+    return false;
+  }
+  function discover() {
+    trackGateway(store('GatewayConnection'));
+    if (!gateway) trackGateway(quietly(()=>api.metro.findByProps('getSocket','isConnected','lastTimeConnectedChanged',{lazy:false})));
+    const fromStore = quietly(() => gateway?.getSocket?.());
+    if(isGateway(fromStore)) {attach(fromStore,'store');return;}
+    moduleSocket(find('modules/gateway/GatewaySocketSingleton.tsx',{lazy:false}));
   }
   function tick() {
     if (!running) return;
     discover();
     if (!permitted()) { status('auth'); return; }
+    const sessions=store('Sessions');
+    const server=sessionPlatform(socket,sessions);
+    const connected=connection();
+    const snapshot=String(connected)+' / '+server+' / '+accountPlatforms(sessions);
+    if(snapshot!==lastSnapshot){lastSnapshot=snapshot;note('CONNECTED / PHONE / ACCOUNT: '+snapshot);}
     if (!socket || !patches.length) { status('missing'); return; }
-    if (!quietly(() => socket.isSessionEstablished())) { status('waiting'); return; }
-    const server = sessionPlatform(socket,store('Sessions'));
+    if (connected !== true) { status('waiting'); return; }
     const desired = choice();
     if (server === desired) { pending = false; status('confirmed:'+server); return; }
+    if (pending && Date.now()>retryUntil) { pending=false;note('RETRY_EXPIRED'); }
     if (!pending) { status(server === 'unknown' ? 'unknown' : 'reported:'+server); return; }
     // Never close a socket if the voice state or authentication state is unknown.
     const voiceStore = store('SelectedChannel');
@@ -124,37 +176,62 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
     const voice = quietly(() => voiceStore.getVoiceChannelId());
     if (voice !== null) { status(voice ? 'voice' : 'blocked'); return; }
     if (server === 'unknown') { status('unknown'); return; }
-    const ws = socket.webSocket ?? socket.ws ?? socket._ws;
-    if (!ws || typeof ws.close !== 'function' || (typeof ws.readyState === 'number' && ws.readyState !== 1)) { status('blocked'); return; }
-    // One explicit attempt only, even if the client automatically RESUMEs or the server rejects the label.
+    const ws = [socket.webSocket,socket.ws,socket._ws,socket.socket,socket.webSocket_,socket.ws_,socket._socket].find(v=>v && typeof v.close==='function' && (typeof v.readyState!=='number'||v.readyState===1));
+    if (!ws) { status('blocked'); return; }
     pending = false;
-    lastAttempt = Date.now();
+    lastAttempt = Date.now(); note('MANUAL_CLOSE_ONCE');
     status('retrying');
     try { ws.close(1000,'Device presence changed'); } catch { status('blocked'); }
   }
-  function refresh() { quietly(tick); }
+  function refresh() { try{tick();}catch{note('REFRESH_ERROR');status('error');} }
   function start() {
     if (running) return;
-    running = true; authLost = false; seenAuth = false; lastStatus = ''; lastAttempt = null;
+    running = true; authLost = false; seenAuth = false; lastStatus = ''; lastAttempt = null; lastSnapshot='';lastAuth=null; logs.length=0;note('START');
+    // Discover before scheduling; some iOS runtimes expose timers directly rather than on globalThis.
+    refresh();
     for (const action of ['CONNECTION_OPEN','CONNECTION_RESUMED','SESSIONS_REPLACE','VOICE_STATE_UPDATES','LOGOUT']) {
       const fn = quietly(() => api.flux.onAction(action, () => {
+        if(['CONNECTION_OPEN','CONNECTION_RESUMED','LOGOUT'].includes(action))note(action);
         if (action === 'LOGOUT') { authLost = true; pending = false; }
         refresh();
       }));
       if (typeof fn === 'function') unsub.push(fn);
     }
-    const change = quietly(() => api.storage.onChange(e => e.store === settings.pluginId && (e.key === 'device' || e.key === null), () => { pending = false; refresh(); }));
+    for (const [filter,callback] of [
+      [()=>api.metro.filters.byFilePath('modules/gateway/GatewaySocketSingleton.tsx'),moduleSocket],
+      [()=>api.metro.filters.byFluxStore('GatewayConnection',true),trackGateway]
+    ]) {
+      const fn=quietly(()=>api.metro.onModuleLoaded(filter(),v=>{if(running){callback(v);refresh();}}));
+      if(typeof fn==='function')unsub.push(fn);
+    }
+    const change = quietly(() => api.storage.onChange(e => e.store === settings.pluginId && (e.key === 'device' || e.key === null), () => { pending = false; note('SETTING '+choice());refresh(); }));
     if (typeof change === 'function') unsub.push(change);
-    timer = clock.setInterval(refresh,1200); refresh();
+    try{timer = clock.setInterval(refresh,1200);}catch{note('TIMER_UNAVAILABLE');}
   }
   function stop() {
     running = false; pending = false;
-    if (timer !== undefined) clock.clearInterval(timer);
-    timer = undefined; clear(unsub); clear(patches); socket = undefined; status('inactive');
+    if (timer !== undefined) quietly(()=>clock.clearInterval(timer));
+    timer = undefined; clear(unsub); clear(patches); quietly(()=>gatewayUnpatch?.());gatewayUnpatch=undefined;socket = gateway = undefined;source='none';status('inactive');
   }
   function requestRetry() {
-    if (!running || authLost || (lastAttempt !== null && Date.now() - lastAttempt < 15000)) return;
-    pending = true; refresh();
+    if (!running || authLost || (lastAttempt !== null && Date.now() - lastAttempt < 15000)) {note('RETRY_NOT_ALLOWED');return;}
+    pending = true;retryUntil=Date.now()+120000;note('RETRY_REQUESTED');refresh();
   }
-  return { start,stop,refresh,requestRetry };
+  function diagnostic() {
+    refresh();
+    const sessions=store('Sessions');
+    return [
+      'Device Presence Fixed 1.1.1',
+      'Plugin: '+(running?'started':'NOT STARTED (enable the plugin)'),
+      'Selected: '+choice(),
+      'Status: '+lastStatus,
+      'Gateway: '+source+' / '+patches.length+' hooks',
+      'Connected: '+String(connection() ?? 'unknown'),
+      'Authentication: '+String(authenticated() ?? 'unknown'),
+      'This phone: '+sessionPlatform(socket,sessions),
+      'Account platforms: '+accountPlatforms(sessions),
+      'Recent events:', ...logs.slice(-12)
+    ].join('\n');
+  }
+  return { start,stop,refresh,requestRetry,diagnostic };
 }

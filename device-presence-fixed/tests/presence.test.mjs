@@ -47,7 +47,7 @@ function fixture(){
    _doFastConnectIdentify(){connected=true}
  });
  let socket=createSocket();
- const stores={GatewayConnection:{getSocket:()=>unavailable?undefined:socket},Authentication:{isAuthenticated:()=>auth},SelectedChannel:{getVoiceChannelId:()=>selected},Sessions:{getSessions:()=>({self:{sessionId:'self',clientInfo:{client:platform}},elsewhere:{sessionId:'elsewhere',clientInfo:{client:'web'}}})}};
+ const stores={GatewayConnection:{getSocket:()=>unavailable?undefined:socket,isConnected:()=>connected},Authentication:{isAuthenticated:()=>auth},SelectedChannel:{getVoiceChannelId:()=>selected},Sessions:{getSessions:()=>({self:{sessionId:'self',clientInfo:{client:platform}},elsewhere:{sessionId:'elsewhere',clientInfo:{client:'web'}}})}};
  const patch=(which,obj,key,fn)=>{const original=obj[key]; const wrapped=function(...args){const ctx={original,args,this:this}; if(which==='instead')return fn(ctx);return original.apply(this,fn(ctx)??args)}; obj[key]=wrapped;return ()=>{if(obj[key]===wrapped)obj[key]=original}};
  const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
  const clock={setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
@@ -74,10 +74,23 @@ test('settings persist without reconnect, replacement gateway is discovered, RES
  f.controller.stop();
 });
 test('bundle loads and exposes settings + start/stop under the expected Unbound globals',()=>{
- const f=fixture(); const values={device:'desktop',diagnostic:'inactive'};let panel;
+ const f=fixture(); const values={device:'desktop',diagnostic:'inactive'};let panel,alert;
  const unbound={i18n:{createLocales:m=>({messages:m,useMessages(){}})},storage:{define:s=>({schema:s,values}),onChange:()=>()=>{}},flux:{getStore:()=>undefined,onAction:()=>()=>{}},metro:{findByFilePath:()=>undefined},ui:{SchemaPanel:'panel'}};
- const ctx={unbound,React:{createElement:(type,props)=>(panel={type,props})},addon:{id:'test'},setInterval:()=>1,clearInterval:()=>{}};
+ const ctx={unbound,ReactNative:{Alert:{alert:(title,message)=>{alert={title,message}}}},React:{createElement:(type,props)=>(panel={type,props})},addon:{id:'test'},setInterval:()=>1,clearInterval:()=>{}};
  const wrapper=vm.runInNewContext(fs.readFileSync(new URL('../dist/index.js',import.meta.url),'utf8'),ctx);
  const plugin=wrapper.__load();assert.equal(wrapper.__load(),plugin);
- plugin.start();plugin.SettingsPanel();assert.equal(panel.props.settings.values.diagnostic,'missing');assert.equal(typeof panel.props.actions.retry,'function');plugin.stop();
+ plugin.start();plugin.SettingsPanel();assert.equal(panel.props.settings.values.diagnostic,'missing');assert.equal(typeof panel.props.actions.retry,'function');panel.props.actions.refresh();assert.match(alert.message,/Plugin: started/);assert.match(alert.message,/Gateway: none/);plugin.stop();panel.props.actions.refresh();assert.match(alert.message,/NOT STARTED/);
+});
+
+test('Gateway store connection fallback is supported and diagnostics do not reveal identifiers',()=>{
+ const f=fixture();
+ const socket=f.socket(); delete socket.isSessionEstablished;f.controller.start();assert.equal(f.statuses.at(-1),'reported:mobile');
+ // Hooked Gateway remains discoverable even if the helper is absent.
+ f.socket().send(6,{});f.send();
+ const report=f.controller.diagnostic();
+ assert.match(report,/RESUME \(unchanged\)/);
+ assert.match(report,/IDENTIFY_PACKET/);
+ assert.match(report,/Account platforms: mobile, web/);
+ assert.doesNotMatch(report,/elsewhere|sessionId/);
+ f.controller.stop();
 });
