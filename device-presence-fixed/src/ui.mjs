@@ -13,7 +13,7 @@ const locales = unbound.i18n.createLocales({
 const schema = {kind:'settings',properties:{
   device:{kind:'choice',displayAs:'radio',title:'DEVICE',subtitle:'DEVICE_HINT',default:'desktop',options:[{const:'desktop',title:'DESKTOP'},{const:'web',title:'WEB'},{const:'mobile',title:'MOBILE'},{const:'embedded',title:'CONSOLE'},{const:'vr',title:'VR'}]},
   diagnostic:{kind:'string',displayAs:'input',hidden:true,default:'inactive'},
-  paused:{kind:'boolean',displayAs:'switch',hidden:true,default:false},
+  safetyPausedV2:{kind:'boolean',displayAs:'switch',hidden:true,default:false},
   retry:{kind:'button',displayAs:'button',title:'RETRY',subtitle:'RETRY_HINT',action:'retry'},
   refresh:{kind:'button',displayAs:'button',title:'REFRESH',subtitle:'REFRESH_HINT',action:'refresh'}
 }};
@@ -30,6 +30,6 @@ for (const [key,[title,...values]] of Object.entries(notices)) {
 }
 const defined = unbound.storage.define(schema);
 const settings = defined.values;
-const controller = createPresence(unbound, {get device(){return settings.device},get paused(){return settings.paused},set paused(v){settings.paused=v},pluginId:addon.id}, s=>{if(settings.diagnostic !== s)settings.diagnostic=s;}, {setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:id=>clearInterval(id)});
+const controller = createPresence(unbound, {get device(){return settings.device},get paused(){return settings.safetyPausedV2},set paused(v){settings.safetyPausedV2=v},pluginId:addon.id}, s=>{if(settings.diagnostic !== s)settings.diagnostic=s;}, {setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:id=>clearInterval(id)});
 const actions = {retry:()=>{controller.rearm();ReactNative.Alert.alert('Device Presence Fixed','Ready for the next new identification. Discord was not disconnected.');},refresh:()=>ReactNative.Alert.alert('Device Presence Fixed',controller.diagnostic())};
 return {SettingsPanel:()=>React.createElement(unbound.ui.SchemaPanel,{settings:defined,messages:locales.messages,useMessages:locales.useMessages,predicates,actions,pluginId:addon.id}),start:controller.start,stop:controller.stop};

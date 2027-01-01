@@ -71,6 +71,19 @@ function packetOpcode(args) {
   return record(envelope) ? envelope.op : undefined;
 }
 
+// Inspect only the two labels relevant to this plugin, never the credential fields.
+function identifyHasTarget(args, device) {
+  if (!LABELS[device]) return false;
+  const raw = args[0];
+  const env = typeof raw === 'string' ? quietly(()=>JSON.parse(raw)) : raw;
+  const data = raw === 2 ? args[1] : record(env) && env.op === 2 ? env.d : undefined;
+  const props = data?.properties;
+  if(!record(props))return false;
+  const browser = props.browser ?? props.$browser;
+  const label = props.device ?? props.$device;
+  return browser===LABELS[device].browser && label===LABELS[device].device;
+}
+
 function accountPlatforms(sessions) {
   const all = quietly(() => sessions?.getSessions?.());
   if (!all || typeof all !== 'object') return 'unknown';
@@ -80,8 +93,10 @@ function accountPlatforms(sessions) {
 }
 
 function createPresence(api, settings, onStatus, clock = globalThis) {
-  let running = false, socket, gateway, patches = [], unsub = [], timer, attempt = false, paused = false;
+  let running = false, socket, gateway, patches = [], unsub = [], timer, attempt = false, paused = false, authFalseSince=null;
   let lastStatus = 'inactive', gatewayUnpatch, source = 'none', lastSnapshot = '', lastAuth = null;
+  let stats={identify:0,target:0,resume:0,fast:0};
+  const now=()=>typeof clock.now==='function'?clock.now():Date.now();
   const logs = [];
   const note = event => { logs.push(event); if(logs.length>28)logs.shift(); };
   const store = name => quietly(() => api.flux.getStore(name, { lazy: false }));
@@ -104,10 +119,15 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
   function observeAuth() {
     const auth = authenticated();
     if(auth !== lastAuth){
-      if(lastAuth === true && auth === false) suspendIfUnconfirmed();
+      if(lastAuth === true && auth === false) authFalseSince=now();
+      else if(auth !== false) authFalseSince=null;
       lastAuth = auth;
       note('AUTH '+(typeof auth==='boolean'?auth:'unknown'));
     }
+    // A LOGOUT Flux event by itself is not evidence that credentials were lost.
+    // Debounce a real authenticated -> unauthenticated transition, and pause only
+    // when the outgoing IDENTIFY actually carried the changed device labels.
+    if(auth===false && authFalseSince!==null && now()-authFalseSince>=2500) {suspendIfUnconfirmed();authFalseSince=null;}
     return auth;
   }
   // A real IDENTIFY can occur while AuthenticationStore is still updating during login.
@@ -121,13 +141,13 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
     for (const method of ['_doIdentify','_doFastConnectIdentify']) {
       if (typeof next[method] !== 'function') continue;
       const remove = quietly(() => api.patcher.instead(next, method, ({original,args,this:self}) => {
+        if(method==='_doFastConnectIdentify')stats.fast++;
         note(method === '_doIdentify' ? 'IDENTIFY_METHOD' : 'FAST_IDENTIFY_METHOD');
         const properties = find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx', {interop:false,lazy:false})
           ?? quietly(() => api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false}));
         if (!mayApply()) return original.apply(self,args);
         const hasProperties=properties && typeof properties.getSuperProperties==='function' && typeof properties.extendSuperProperties==='function';
         note(hasProperties ? 'SCOPED_PROPERTIES' : 'PROPERTIES_UNAVAILABLE');
-        if(hasProperties)attempt=true;
         return identifyAs(properties, choice(), () => original.apply(self,args));
       }));
       if (typeof remove === 'function') {patches.push(remove);note('HOOK '+method);}
@@ -137,13 +157,14 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
       const remove = quietly(() => api.patcher.before(next,'send',({args}) => {
         if (!running) return;
         const op = packetOpcode(args);
-        if (op===6) {note('RESUME (unchanged)');return;}
+        if (op===6) {stats.resume++;note('RESUME (unchanged)');return;}
         if (op!==2) return;
-        note('IDENTIFY_PACKET');
+        stats.identify++;note('IDENTIFY_PACKET');
         if (!mayApply()) {note('IDENTIFY_ORIGINAL');return;}
         const nextArgs = quietly(() => rewriteArguments(args, choice()));
-        if(nextArgs)attempt=true;
-        note(nextArgs ? 'IDENTIFY_LABEL '+choice() : 'IDENTIFY_UNCHANGED_OR_ALREADY_PATCHED');
+        const target=quietly(()=>identifyHasTarget(nextArgs??args,choice()))===true;
+        if(target){attempt=true;stats.target++;}
+        note(nextArgs ? 'IDENTIFY_LABEL '+choice() : target?'IDENTIFY_ALREADY_TARGET':'IDENTIFY_LABEL_UNVERIFIED');
         return nextArgs;
       }));
       if (typeof remove === 'function') {patches.push(remove);note('HOOK send');}
@@ -192,13 +213,13 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
   function refresh() { try{tick();}catch{note('REFRESH_ERROR');status('error');} }
   function start() {
     if (running) return;
-    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null; logs.length=0;note('START');
+    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null;authFalseSince=null;stats={identify:0,target:0,resume:0,fast:0};logs.length=0;note('START');
     // Discover before scheduling; some iOS runtimes expose timers directly rather than on globalThis.
     refresh();
     for (const action of ['CONNECTION_OPEN','CONNECTION_RESUMED','SESSIONS_REPLACE','LOGIN_SUCCESS','LOGOUT']) {
       const fn = quietly(() => api.flux.onAction(action, () => {
-        if(['CONNECTION_OPEN','CONNECTION_RESUMED','LOGIN_SUCCESS','LOGOUT'].includes(action))note(action);
-        if (action === 'LOGOUT') suspendIfUnconfirmed();
+        if(action==='LOGOUT') note('LOGOUT_EVENT auth='+String(authenticated() ?? 'unknown'));
+        else if(['CONNECTION_OPEN','CONNECTION_RESUMED','LOGIN_SUCCESS'].includes(action))note(action);
         refresh();
       }));
       if (typeof fn === 'function') unsub.push(fn);
@@ -229,7 +250,7 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
     refresh();
     const sessions=store('Sessions');
     return [
-      'Device Presence Fixed 1.1.2',
+      'Device Presence Fixed 1.1.3',
       'Plugin: '+(running?'started':'NOT STARTED (enable the plugin)'),
       'Selected: '+choice(),
       'Status: '+lastStatus,
@@ -239,7 +260,9 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
       'Authentication: '+String(authenticated() ?? 'unknown'),
       'This phone: '+sessionPlatform(socket,sessions),
       'Account platforms: '+accountPlatforms(sessions),
-      'Recent events:', ...logs.slice(-12)
+      'IDENTIFY / target: '+stats.identify+' / '+stats.target,
+      'RESUME / fast: '+stats.resume+' / '+stats.fast,
+      'Recent events:', ...logs.slice(-8)
     ].join('\n');
   }
   return { start,stop,refresh,rearm,diagnostic };
@@ -260,7 +283,7 @@ const locales = unbound.i18n.createLocales({
 const schema = {kind:'settings',properties:{
   device:{kind:'choice',displayAs:'radio',title:'DEVICE',subtitle:'DEVICE_HINT',default:'desktop',options:[{const:'desktop',title:'DESKTOP'},{const:'web',title:'WEB'},{const:'mobile',title:'MOBILE'},{const:'embedded',title:'CONSOLE'},{const:'vr',title:'VR'}]},
   diagnostic:{kind:'string',displayAs:'input',hidden:true,default:'inactive'},
-  paused:{kind:'boolean',displayAs:'switch',hidden:true,default:false},
+  safetyPausedV2:{kind:'boolean',displayAs:'switch',hidden:true,default:false},
   retry:{kind:'button',displayAs:'button',title:'RETRY',subtitle:'RETRY_HINT',action:'retry'},
   refresh:{kind:'button',displayAs:'button',title:'REFRESH',subtitle:'REFRESH_HINT',action:'refresh'}
 }};
@@ -277,7 +300,7 @@ for (const [key,[title,...values]] of Object.entries(notices)) {
 }
 const defined = unbound.storage.define(schema);
 const settings = defined.values;
-const controller = createPresence(unbound, {get device(){return settings.device},get paused(){return settings.paused},set paused(v){settings.paused=v},pluginId:addon.id}, s=>{if(settings.diagnostic !== s)settings.diagnostic=s;}, {setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:id=>clearInterval(id)});
+const controller = createPresence(unbound, {get device(){return settings.device},get paused(){return settings.safetyPausedV2},set paused(v){settings.safetyPausedV2=v},pluginId:addon.id}, s=>{if(settings.diagnostic !== s)settings.diagnostic=s;}, {setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:id=>clearInterval(id)});
 const actions = {retry:()=>{controller.rearm();ReactNative.Alert.alert('Device Presence Fixed','Ready for the next new identification. Discord was not disconnected.');},refresh:()=>ReactNative.Alert.alert('Device Presence Fixed',controller.diagnostic())};
 return {SettingsPanel:()=>React.createElement(unbound.ui.SchemaPanel,{settings:defined,messages:locales.messages,useMessages:locales.useMessages,predicates,actions,pluginId:addon.id}),start:controller.start,stop:controller.stop};
 

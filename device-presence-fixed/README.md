@@ -1,4 +1,4 @@
-# Device Presence Fixed 1.1.2
+# Device Presence Fixed 1.1.3
 
 Experimental Unbound add-on based on [Device Presence 1.0.1](https://github.com/LittleStrawberry14/device-presence/tree/e5897189d317be5e5fef7394506f16a75aee8514) by LittleStrawberry. Desktop is the default; Web, Mobile, Console and VR remain selectable.
 
@@ -6,11 +6,11 @@ Experimental Unbound add-on based on [Device Presence 1.0.1](https://github.com/
 
 The previous version's manual WebSocket close could lead to Discord signing the user out. This version removes every forced disconnect/reconnect path. It patches only identifications that Discord already initiates. It never alters RESUME, credentials or session state and never issues login/logout, connect or close calls.
 
-The selected platform persists through normal login, even if AuthenticationStore briefly reports false during the handshake. If authentication is lost before a modified identification is confirmed, the plugin pauses changes to avoid repeated failed logins. **Apply on next identification** clears the safety pause without disconnecting Discord. No action forces an existing Mobile session to become Desktop; Discord may resume its existing session or use a native fast-connect path outside the plugin. The server may also reject modified properties, and account sign-out cannot be ruled out.
+The selected platform persists through normal login, even if AuthenticationStore briefly reports false during the handshake. If authentication is observed false for at least 2.5 seconds following a confirmed authenticated state and a modified outgoing IDENTIFY is still unconfirmed, the plugin pauses changes to avoid repeated failed logins. A LOGOUT Flux action alone does not trigger the pause; the old pause flag is migrated to a new schema key. **Apply on next identification** clears the safety pause without disconnecting Discord. No action forces an existing Mobile session to become Desktop; Discord may resume its existing session or use a native fast-connect path outside the plugin. The server may also reject modified properties, and account sign-out cannot be ruled out.
 
 ## Diagnostics
 
-**View diagnostics** shows the plugin state, hooked methods, recent IDENTIFY/RESUME events, whether the patch paused, and server-reported platform for this phone plus account-wide platform labels. It contains no account credentials, user/session IDs or message contents.
+**View diagnostics** shows the plugin state, hooked methods, counts of IDENTIFY/target/RESUME/fast-identify events, recent events, whether the patch paused, and server-reported platform for this phone plus account-wide platform labels. It contains no account credentials, user/session IDs or message contents.
 
 ## Install
 

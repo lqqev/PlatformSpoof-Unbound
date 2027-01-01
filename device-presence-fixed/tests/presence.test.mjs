@@ -35,7 +35,7 @@ test('session report is restricted to this socket, never other signed-in devices
  assert.equal(sessionPlatform({},s),'unknown');
 });
 function fixture(){
- let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], statuses=[], listeners={}, timers=new Map(), id=0;
+ let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], statuses=[], listeners={}, timers=new Map(), id=0, time=1000;
  const settings={device:'desktop',pluginId:'test'};
  const properties={browser:'Discord iOS',device:'iPhone'};
  const helper={getSuperProperties:()=>properties,extendSuperProperties:x=>Object.assign(properties,x)};
@@ -50,9 +50,9 @@ function fixture(){
  const stores={GatewayConnection:{getSocket:()=>unavailable?undefined:socket,isConnected:()=>connected},Authentication:{isAuthenticated:()=>auth},SelectedChannel:{getVoiceChannelId:()=>selected},Sessions:{getSessions:()=>({self:{sessionId:'self',clientInfo:{client:platform}},elsewhere:{sessionId:'elsewhere',clientInfo:{client:'web'}}})}};
  const patch=(which,obj,key,fn)=>{const original=obj[key]; const wrapped=function(...args){const ctx={original,args,this:this}; if(which==='instead')return fn(ctx);return original.apply(this,fn(ctx)??args)}; obj[key]=wrapped;return ()=>{if(obj[key]===wrapped)obj[key]=original}};
  const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
- const clock={setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
+ const clock={now:()=>time,setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
  const controller=createPresence(api,settings,s=>statuses.push(s),clock);
- return {controller,settings,properties,sends,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes};
+ return {controller,settings,properties,sends,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms}};
 }
 test('startup, mode changes and rearming never disconnect the gateway',()=>{
  const f=fixture();f.controller.start();
@@ -74,10 +74,19 @@ test('normal relogin reapplies selection even while AuthenticationStore is still
 });
 test('failed unconfirmed identify pauses the patch; explicit rearm does not disconnect',()=>{
  const f=fixture();f.controller.start();f.send();
- f.setAuth(false);f.listeners.LOGOUT();assert.equal(f.settings.paused,true);
+ f.setAuth(false);f.listeners.LOGOUT();assert.notEqual(f.settings.paused,true);f.advance(2600);f.controller.refresh();assert.equal(f.settings.paused,true);
  f.replace();f.controller.refresh();f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');
  f.setAuth(true);f.controller.rearm();assert.equal(f.settings.paused,false);f.send();
  assert.equal(f.sends.at(-1).properties.browser,'Discord Client');assert.equal(f.closes(),0);
+ f.controller.stop();
+});
+test('LOGOUT events with Authentication still true cannot suspend an identification',()=>{
+ const f=fixture();f.controller.start();f.send();
+ f.listeners.LOGOUT();f.advance(5000);f.controller.refresh();
+ assert.notEqual(f.settings.paused,true);f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord Client');
+ f.setAuth(false);f.controller.refresh();f.advance(1000);f.setAuth(true);f.controller.refresh();f.advance(5000);f.controller.refresh();
+ assert.notEqual(f.settings.paused,true);
+ assert.match(f.controller.diagnostic(),/IDENTIFY \/ target: 2 \/ 2/);
  f.controller.stop();
 });
 test('settings persist and a replacement gateway is discovered; RESUME is unchanged',()=>{
