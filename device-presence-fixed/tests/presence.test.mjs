@@ -2,24 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
-import {createPresence, identifyAs, rewriteArguments, rewriteFastConnectArguments, sessionPlatform} from '../src/core.mjs';
-test('scoped super properties restore even for nested calls and exceptions',()=>{
+import {createPresence, rewriteLabelObject, rewriteArguments, rewriteFastConnectArguments, sessionPlatform} from '../src/core.mjs';
+test('browser label changes are immutable and do not edit device, OS or shared source properties',()=>{
  const p={browser:'Discord iOS',device:'iPhone',os:'iOS'};
- const helper={getSuperProperties:()=>p,extendSuperProperties:x=>Object.assign(p,x)};
- assert.throws(()=>identifyAs(helper,'desktop',()=>{
-   assert.deepEqual(p,{browser:'Discord Client',device:'Desktop',os:'iOS'});
-   identifyAs(helper,'web',()=>assert.equal(p.browser,'Chrome'));
-   assert.equal(p.browser,'Discord Client'); throw Error('test');
- }));
+ const changed=rewriteLabelObject(p,'desktop');
+ assert.deepEqual(changed,{browser:'Discord Client',device:'iPhone',os:'iOS'});
  assert.deepEqual(p,{browser:'Discord iOS',device:'iPhone',os:'iOS'});
- assert.equal(identifyAs(helper,'mobile',()=>p.browser),'Discord iOS');
+ assert.equal(rewriteLabelObject(p,'mobile'),p);
 });
-test('only IDENTIFY browser/device fields change, including legacy keys',()=>{
+test('only IDENTIFY browser fields change, including legacy keys',()=>{
  const data={properties:{browser:'Discord iOS',device:'iPhone',os:'iOS',$browser:'Discord iOS',$device:'iPhone'},presence:{status:'online'},capabilities:7};
  const args=[2,data,'extra'];
  const [op,out,rest]=rewriteArguments(args,'desktop');
  assert.equal(op,2); assert.equal(rest,'extra');
- assert.deepEqual(out.properties,{browser:'Discord Client',device:'Desktop',os:'iOS',$browser:'Discord Client',$device:'Desktop'});
+ assert.deepEqual(out.properties,{browser:'Discord Client',device:'iPhone',os:'iOS',$browser:'Discord Client',$device:'iPhone'});
  assert.equal(data.properties.device,'iPhone'); assert.equal(out.presence,data.presence);
  const raw=JSON.stringify({op:2,d:data});
  assert.equal(JSON.parse(rewriteArguments([raw],'web')[0]).d.properties.browser,'Chrome');
@@ -35,10 +31,10 @@ test('session report is restricted to this socket, never other signed-in devices
  assert.equal(sessionPlatform({},s),'unknown');
 });
 function fixture(){
- let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], fastSends=[], statuses=[], listeners={}, timers=new Map(), id=0, time=1000;
+ let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], fastSends=[], statuses=[], listeners={}, timers=new Map(), id=0, time=1000, sharedReads=0, sharedWrites=0;
  const settings={device:'desktop',pluginId:'test'};
  const properties={browser:'Discord iOS',device:'iPhone'};
- const helper={getSuperProperties:()=>properties,extendSuperProperties:x=>Object.assign(properties,x)};
+ const helper={getSuperProperties:()=>{sharedReads++;return properties},extendSuperProperties:x=>{sharedWrites++;Object.assign(properties,x)}};
  const createSocket=()=>({
    sessionId:'self',isSessionEstablished:()=>connected,
    webSocket:{readyState:1,close(){closes++; socket._doIdentify(); platform=sends.at(-1).properties.browser==='Discord Client'?'desktop':sends.at(-1).properties.browser==='Chrome'?'web':'mobile';}},
@@ -53,7 +49,7 @@ function fixture(){
  const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:path.includes('/fast_connect')?fastModule:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
  const clock={now:()=>time,setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
  const controller=createPresence(api,settings,s=>statuses.push(s),clock);
- return {controller,settings,properties,sends,fastSends,fastModule,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms}};
+ return {controller,settings,properties,sends,fastSends,fastModule,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms},sharedActivity:()=>[sharedReads,sharedWrites]};
 }
 test('startup, mode changes and rearming never disconnect the gateway',()=>{
  const f=fixture();f.controller.start();
@@ -123,13 +119,16 @@ test('fast-connect options are narrowly changed without touching other fields or
  const p={browser:'Discord iOS',device:'iPhone',os:'iOS',release_channel:'stable'};
  const input={gatewayOptions:{unexpected:'untouched'},identify:{properties:p,capabilities:9}};
  const out=rewriteFastConnectArguments([input,'other'],'desktop');
- assert.equal(out[0].identify.properties.browser,'Discord Client');assert.equal(out[0].identify.properties.device,'Desktop');
+ assert.equal(out[0].identify.properties.browser,'Discord Client');assert.equal(out[0].identify.properties.device,'iPhone');
  assert.equal(out[0].identify.properties.os,'iOS');assert.equal(out[0].identify.capabilities,9);assert.equal(out[0].gatewayOptions,input.gatewayOptions);
  assert.equal(p.browser,'Discord iOS');assert.equal(out[1],'other');
  const serialized=rewriteFastConnectArguments([JSON.stringify({op:2,d:{properties:p}})],'web');
  assert.equal(JSON.parse(serialized[0]).d.properties.browser,'Chrome');
  assert.equal(rewriteFastConnectArguments([{op:6,d:{properties:p}}],'web'),undefined);
  assert.equal(rewriteFastConnectArguments([{arbitrary:{properties:p}}],'web'),undefined);
+ assert.equal(rewriteFastConnectArguments([{superProperties:p,clientProperties:p,headers:{'X-Super-Properties':'original'}}],'web'),undefined);
+ assert.equal(rewriteFastConnectArguments([{properties:p}],'web','createFastConnectSocket'),undefined);
+ assert.equal(rewriteFastConnectArguments([{properties:p}],'web','identifyWebSocket')[0].properties.browser,'Chrome');
  assert.equal(rewriteFastConnectArguments([input],'mobile'),undefined);
 });
 test('early fast connect exports are patched and restored without initiating a connection',()=>{
@@ -139,10 +138,27 @@ test('early fast connect exports are patched and restored without initiating a c
  assert.equal(f.fastModule.createFastConnectSocket(payload),'native-socket');
  assert.equal(f.fastSends[0].identify.properties.browser,'Discord Client');
  assert.equal(f.properties.browser,'Discord iOS');
+ assert.deepEqual(f.sharedActivity(),[0,0]);
  f.fastModule.identifyWebSocket(payload);
- assert.equal(f.fastSends[1].identify.properties.device,'Desktop');
+ assert.equal(f.fastSends[1].identify.properties.device,'iPhone');
  assert.match(f.controller.diagnostic(),/Early hooks \/ calls \/ changed: 2 \/ 2 \/ 2/);
  f.controller.stop();f.fastModule.createFastConnectSocket(payload);
  assert.equal(f.fastSends[2].identify.properties.browser,'Discord iOS');
  assert.equal(f.closes(),0);
+});
+
+test('shared property helper and HTTP headers are never read or written by plugin across fast and normal identify',()=>{
+ const f=fixture(); f.controller.start();
+ const original={browser:'Discord iOS',device:'iPhone'};
+ const opts={identify:{properties:original},superProperties:original,headers:{'X-Super-Properties':'unchanged'}};
+ f.fastModule.createFastConnectSocket(opts);
+ f.send();
+ const transmitted=f.fastSends[0];
+ assert.equal(transmitted.identify.properties.browser,'Discord Client');
+ assert.equal(transmitted.identify.properties.device,'iPhone');
+ assert.equal(transmitted.superProperties,original);
+ assert.equal(transmitted.headers,opts.headers);
+ assert.equal(original.browser,'Discord iOS');
+ assert.deepEqual(f.sharedActivity(),[0,0]);
+ f.controller.stop();
 });

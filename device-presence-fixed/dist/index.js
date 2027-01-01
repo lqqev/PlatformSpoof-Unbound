@@ -12,27 +12,21 @@ const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const own = (x,k) => Object.prototype.hasOwnProperty.call(x,k);
 const quietly = fn => { try { return fn(); } catch {} };
 
-function identifyAs(properties, device, identify) {
-  if (!properties || !LABELS[device]) return identify();
-  const original = quietly(() => properties.getSuperProperties());
-  if (!record(original) || typeof original.browser !== 'string' || typeof original.device !== 'string') return identify();
-  const saved = { browser: original.browser, device: original.device };
-  try { properties.extendSuperProperties(LABELS[device]); }
-  catch { quietly(() => properties.extendSuperProperties(saved)); return identify(); }
-  try { return identify(); }
-  finally { quietly(() => properties.extendSuperProperties(saved)); }
+// Never edit the shared super-properties object or the native HTTP configuration.
+// Preserve the real device/OS fields; only an existing browser label in IDENTIFY is changed.
+function rewriteLabelObject(props, device) {
+  if(!LABELS[device] || !record(props))return props;
+  const keys=['browser','$browser'].filter(k=>own(props,k)&&typeof props[k]==='string'&&props[k]!==LABELS[device].browser);
+  if(!keys.length)return props;
+  const next={...props};
+  for(const key of keys)next[key]=LABELS[device].browser;
+  return next;
 }
 
 function rewriteIdentify(data, device) {
-  if (!LABELS[device] || !record(data) || !record(data.properties)) return data;
-  const p = data.properties;
-  if (!own(p,'browser') && !own(p,'$browser') && !own(p,'device') && !own(p,'$device')) return data;
-  const next = { ...p };
-  for (const key of ['browser','$browser','device','$device']) {
-    if (own(p,key) && typeof p[key] === 'string') next[key] = LABELS[device][key.replace('$','')];
-  }
-  if (Object.keys(next).every(k => next[k] === p[k])) return data;
-  return { ...data, properties: next };
+  if(!record(data)||!record(data.properties))return data;
+  const next=rewriteLabelObject(data.properties,device);
+  return next===data.properties?data:{...data,properties:next};
 }
 
 // Existing GatewaySocket.send may take (op, data), an envelope, or a JSON envelope.
@@ -80,50 +74,51 @@ function identifyHasTarget(args, device) {
   const props = data?.properties;
   if(!record(props))return false;
   const browser = props.browser ?? props.$browser;
-  const label = props.device ?? props.$device;
-  return browser===LABELS[device].browser && label===LABELS[device].device;
+  return browser===LABELS[device].browser;
 }
 
-// Fast Connect can build its identify options before GatewaySocket._doFastConnectIdentify.
-// Change only recognized label objects, and only inside the known fast-connect/identify exports.
-const FAST_CONTAINERS=['properties','superProperties','super_properties','identifyProperties','clientProperties','identify','identifyPayload','identifyData','payload','data','d'];
-function rewriteLabelObject(obj, device) {
-  if(!record(obj) || !LABELS[device])return obj;
-  const b=own(obj,'browser')||own(obj,'$browser'), d=own(obj,'device')||own(obj,'$device');
-  if(!b||!d)return obj;
-  const updated={...obj};
-  for(const key of ['browser','$browser','device','$device']) {
-    if(own(obj,key)&&typeof obj[key]==='string')updated[key]=LABELS[device][key.replace('$','')];
-  }
-  return Object.keys(updated).some(key=>updated[key]!==obj[key])?updated:obj;
-}
-function rewriteFastConnectArguments(args, device) {
+// Fast Connect can build IDENTIFY before GatewaySocket takes over. Restrict changes to
+// explicit identify options, not general superProperties, clientProperties, or HTTP headers.
+const IDENTIFY_CONTAINERS=['identify','identifyPayload','identifyData'];
+function rewriteFastConnectArguments(args, device, method='createFastConnectSocket') {
   if(!LABELS[device])return undefined;
-  function visit(input, depth) {
-    if(!record(input)||depth>3)return input;
-    // Explicit non-identify gateway envelopes must never be rewritten.
-    if(own(input,'op') && typeof input.op==='number' && input.op!==2)return input;
-    let result=rewriteLabelObject(input,device);
-    for(const key of FAST_CONTAINERS) {
+  function visit(input, depth=0, explicit=false) {
+    if(!record(input)||depth>2)return input;
+    if(own(input,'op') && typeof input.op==='number'){
+      if(input.op!==2)return input;
+      const next=rewriteIdentify(input.d,device);
+      return next===input.d?input:{...input,d:next};
+    }
+    let result=input;
+    const knownIdentify = explicit || method==='identifyWebSocket' || own(input,'capabilities') || own(input,'client_state');
+    if(knownIdentify)result=rewriteIdentify(input,device);
+    if((explicit || method==='identifyWebSocket')&&(own(input,'device')||own(input,'$device'))){
+      const next=rewriteLabelObject(result,device);if(next!==result)result=next;
+    }
+    for(const key of IDENTIFY_CONTAINERS) {
       if(!own(input,key)||!record(input[key]))continue;
-      const next=visit(input[key],depth+1);
+      const next=visit(input[key],depth+1,true);
       if(next!==input[key]){
         if(result===input)result={...input};
         result[key]=next;
       }
     }
+    if(own(input,'identifyProperties')&&record(input.identifyProperties)){
+      const next=rewriteLabelObject(input.identifyProperties,device);
+      if(next!==input.identifyProperties){if(result===input)result={...input};result.identifyProperties=next;}
+    }
     return result;
   }
   let changed=false;
   const next=args.map((arg)=>{
-    // A serialized options object may be present; leave other strings & binary data untouched.
+    // Only JSON options whose shape explicitly identifies the gateway are eligible.
     if(typeof arg==='string' && arg.trimStart().startsWith('{')){
       const parsed=quietly(()=>JSON.parse(arg));
-      const modified=quietly(()=>visit(parsed,0));
+      const modified=quietly(()=>visit(parsed));
       if(record(parsed)&&modified!==undefined&&modified!==parsed){changed=true;return JSON.stringify(modified);}
       return arg;
     }
-    const modified=quietly(()=>visit(arg,0));
+    const modified=quietly(()=>visit(arg));
     if(modified!==undefined&&modified!==arg){changed=true;return modified;}
     return arg;
   });
@@ -181,8 +176,6 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
   // We never initiate a connection, so never latch off merely because auth was previously false.
   function mayApply() { return running && !paused && choice() !== 'mobile'; }
   const isGateway = next => !!next && (typeof next.send === 'function' || typeof next._doIdentify === 'function' || typeof next._doFastConnectIdentify === 'function');
-  const getProperties=()=>find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx',{interop:false,lazy:false})
-      ?? quietly(()=>api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false}));
   function trackFastModule(mod) {
     if(!running || !mod)return;
     for(const candidate of [mod,mod.default]) {
@@ -194,11 +187,11 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
         const remove=quietly(()=>api.patcher.instead(candidate,method,({original,args,this:self})=>{
           stats.fastCalls++;note('EARLY '+method);
           if(!mayApply())return original.apply(self,args);
-          const modified=quietly(()=>rewriteFastConnectArguments(args,choice()));
+          const modified=quietly(()=>rewriteFastConnectArguments(args,choice(),method));
           if(modified){stats.fastChanges++;attempt=true;note('EARLY_LABEL '+choice());}
           // This is still Discord's own socket creation or identification function.
           // It is never invoked independently by the plugin.
-          return identifyAs(getProperties(),choice(),()=>original.apply(self,modified??args));
+          return original.apply(self,modified??args);
         }));
         if(typeof remove==='function'){keys.add(method);fastPatches.push(remove);note('EARLY_HOOK '+method);}
         else {keys.add(method);note('EARLY_HOOK_FAILED '+method);}
@@ -222,11 +215,8 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
       const remove = quietly(() => api.patcher.instead(next, method, ({original,args,this:self}) => {
         if(method==='_doFastConnectIdentify')stats.fast++;
         note(method === '_doIdentify' ? 'IDENTIFY_METHOD' : 'FAST_IDENTIFY_METHOD');
-        const properties = getProperties();
-        if (!mayApply()) return original.apply(self,args);
-        const hasProperties=properties && typeof properties.getSuperProperties==='function' && typeof properties.extendSuperProperties==='function';
-        note(hasProperties ? 'SCOPED_PROPERTIES' : 'PROPERTIES_UNAVAILABLE');
-        return identifyAs(properties, choice(), () => original.apply(self,args));
+        // Observation only. No shared props are changed at any time.
+        return original.apply(self,args);
       }));
       if (typeof remove === 'function') {patches.push(remove);note('HOOK '+method);}
       else note('HOOK_FAILED '+method);
@@ -331,9 +321,10 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
     refresh();
     const sessions=store('Sessions');
     return [
-      'Device Presence Fixed 1.1.4',
+      'Device Presence Fixed 1.1.5',
       'Plugin: '+(running?'started':'NOT STARTED (enable the plugin)'),
       'Selected: '+choice(),
+      'Mode: browser-only / Gateway payload',
       'Status: '+lastStatus,
       'Safety pause: '+(paused?'on':'off'),
       'Gateway: '+source+' / '+patches.length+' hooks',
@@ -352,7 +343,7 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
 
 // Runtime UI for Unbound 1.0+.
 const locales = unbound.i18n.createLocales({
-  DEVICE:'Show this phone as', DEVICE_HINT:'Applies on the next new Gateway identification. Never forces Discord to reconnect.',
+  DEVICE:'Show this phone as', DEVICE_HINT:'Compatibility mode: only the Gateway browser label changes. Keeps real device, OS and HTTP properties.',
   DESKTOP:'Desktop', WEB:'Web', MOBILE:'Mobile (actual device)', CONSOLE:'Console', VR:'VR (Meta Quest 3)',
   RETRY:'Apply on next identification', RETRY_HINT:'Re-enables a paused patch without disconnecting your account. An existing session cannot be changed immediately.',
   REFRESH:'View diagnostics', REFRESH_HINT:'Shows local Gateway activity and server-reported platforms. No tokens or session IDs.',
