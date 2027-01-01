@@ -83,6 +83,52 @@ export function identifyHasTarget(args, device) {
   return browser===LABELS[device].browser && label===LABELS[device].device;
 }
 
+// Fast Connect can build its identify options before GatewaySocket._doFastConnectIdentify.
+// Change only recognized label objects, and only inside the known fast-connect/identify exports.
+const FAST_CONTAINERS=['properties','superProperties','super_properties','identifyProperties','clientProperties','identify','identifyPayload','identifyData','payload','data','d'];
+function rewriteLabelObject(obj, device) {
+  if(!record(obj) || !LABELS[device])return obj;
+  const b=own(obj,'browser')||own(obj,'$browser'), d=own(obj,'device')||own(obj,'$device');
+  if(!b||!d)return obj;
+  const updated={...obj};
+  for(const key of ['browser','$browser','device','$device']) {
+    if(own(obj,key)&&typeof obj[key]==='string')updated[key]=LABELS[device][key.replace('$','')];
+  }
+  return Object.keys(updated).some(key=>updated[key]!==obj[key])?updated:obj;
+}
+export function rewriteFastConnectArguments(args, device) {
+  if(!LABELS[device])return undefined;
+  function visit(input, depth) {
+    if(!record(input)||depth>3)return input;
+    // Explicit non-identify gateway envelopes must never be rewritten.
+    if(own(input,'op') && typeof input.op==='number' && input.op!==2)return input;
+    let result=rewriteLabelObject(input,device);
+    for(const key of FAST_CONTAINERS) {
+      if(!own(input,key)||!record(input[key]))continue;
+      const next=visit(input[key],depth+1);
+      if(next!==input[key]){
+        if(result===input)result={...input};
+        result[key]=next;
+      }
+    }
+    return result;
+  }
+  let changed=false;
+  const next=args.map((arg)=>{
+    // A serialized options object may be present; leave other strings & binary data untouched.
+    if(typeof arg==='string' && arg.trimStart().startsWith('{')){
+      const parsed=quietly(()=>JSON.parse(arg));
+      const modified=quietly(()=>visit(parsed,0));
+      if(record(parsed)&&modified!==undefined&&modified!==parsed){changed=true;return JSON.stringify(modified);}
+      return arg;
+    }
+    const modified=quietly(()=>visit(arg,0));
+    if(modified!==undefined&&modified!==arg){changed=true;return modified;}
+    return arg;
+  });
+  return changed?next:undefined;
+}
+
 export function accountPlatforms(sessions) {
   const all = quietly(() => sessions?.getSessions?.());
   if (!all || typeof all !== 'object') return 'unknown';
@@ -92,9 +138,10 @@ export function accountPlatforms(sessions) {
 }
 
 export function createPresence(api, settings, onStatus, clock = globalThis) {
-  let running = false, socket, gateway, patches = [], unsub = [], timer, attempt = false, paused = false, authFalseSince=null;
+  let running = false, socket, gateway, patches = [], fastPatches=[], fastPatched=new WeakMap(), unsub = [], timer, attempt = false, paused = false, authFalseSince=null;
   let lastStatus = 'inactive', gatewayUnpatch, source = 'none', lastSnapshot = '', lastAuth = null;
-  let stats={identify:0,target:0,resume:0,fast:0};
+  let stats={identify:0,target:0,resume:0,fast:0,fastCalls:0,fastChanges:0};
+  let lastFastScan=null;
   const now=()=>typeof clock.now==='function'?clock.now():Date.now();
   const logs = [];
   const note = event => { logs.push(event); if(logs.length>28)logs.shift(); };
@@ -133,6 +180,38 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   // We never initiate a connection, so never latch off merely because auth was previously false.
   function mayApply() { return running && !paused && choice() !== 'mobile'; }
   const isGateway = next => !!next && (typeof next.send === 'function' || typeof next._doIdentify === 'function' || typeof next._doFastConnectIdentify === 'function');
+  const getProperties=()=>find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx',{interop:false,lazy:false})
+      ?? quietly(()=>api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false}));
+  function trackFastModule(mod) {
+    if(!running || !mod)return;
+    for(const candidate of [mod,mod.default]) {
+      if(!candidate || (typeof candidate!=='object'&&typeof candidate!=='function'))continue;
+      let keys=fastPatched.get(candidate);
+      if(!keys){keys=new Set();fastPatched.set(candidate,keys);}
+      for(const method of ['createFastConnectSocket','identifyWebSocket']){
+        if(keys.has(method)||typeof candidate[method]!=='function')continue;
+        const remove=quietly(()=>api.patcher.instead(candidate,method,({original,args,this:self})=>{
+          stats.fastCalls++;note('EARLY '+method);
+          if(!mayApply())return original.apply(self,args);
+          const modified=quietly(()=>rewriteFastConnectArguments(args,choice()));
+          if(modified){stats.fastChanges++;attempt=true;note('EARLY_LABEL '+choice());}
+          // This is still Discord's own socket creation or identification function.
+          // It is never invoked independently by the plugin.
+          return identifyAs(getProperties(),choice(),()=>original.apply(self,modified??args));
+        }));
+        if(typeof remove==='function'){keys.add(method);fastPatches.push(remove);note('EARLY_HOOK '+method);}
+        else {keys.add(method);note('EARLY_HOOK_FAILED '+method);}
+      }
+    }
+  }
+  function discoverFast() {
+    if(lastFastScan!==null && now()-lastFastScan<5000)return;
+    lastFastScan=now();
+    trackFastModule(find('modules/gateway/native/fast_connect.tsx',{interop:false,lazy:false}));
+    if(!fastPatches.length)trackFastModule(quietly(()=>api.metro.findByProps('createFastConnectSocket','closeFastConnectSocket',{interop:false,lazy:false})));
+    // identifyWebSocket is a named SDK export; use it only if there's an exact matching export.
+    trackFastModule(quietly(()=>api.metro.findByProps('identifyWebSocket',{interop:false,lazy:false})));
+  }
   function attach(next, from = 'gateway') {
     if (!isGateway(next) || next === socket) return;
     clear(patches); socket = next; source = from;
@@ -142,8 +221,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
       const remove = quietly(() => api.patcher.instead(next, method, ({original,args,this:self}) => {
         if(method==='_doFastConnectIdentify')stats.fast++;
         note(method === '_doIdentify' ? 'IDENTIFY_METHOD' : 'FAST_IDENTIFY_METHOD');
-        const properties = find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx', {interop:false,lazy:false})
-          ?? quietly(() => api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false}));
+        const properties = getProperties();
         if (!mayApply()) return original.apply(self,args);
         const hasProperties=properties && typeof properties.getSuperProperties==='function' && typeof properties.extendSuperProperties==='function';
         note(hasProperties ? 'SCOPED_PROPERTIES' : 'PROPERTIES_UNAVAILABLE');
@@ -185,6 +263,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
     return false;
   }
   function discover() {
+    discoverFast();
     trackGateway(store('GatewayConnection'));
     if (!gateway) trackGateway(quietly(()=>api.metro.findByProps('getSocket','isConnected','lastTimeConnectedChanged',{lazy:false})));
     const fromStore = quietly(() => gateway?.getSocket?.());
@@ -212,7 +291,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   function refresh() { try{tick();}catch{note('REFRESH_ERROR');status('error');} }
   function start() {
     if (running) return;
-    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null;authFalseSince=null;stats={identify:0,target:0,resume:0,fast:0};logs.length=0;note('START');
+    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null;authFalseSince=null;lastFastScan=null;stats={identify:0,target:0,resume:0,fast:0,fastCalls:0,fastChanges:0};logs.length=0;note('START');
     // Discover before scheduling; some iOS runtimes expose timers directly rather than on globalThis.
     refresh();
     for (const action of ['CONNECTION_OPEN','CONNECTION_RESUMED','SESSIONS_REPLACE','LOGIN_SUCCESS','LOGOUT']) {
@@ -224,6 +303,8 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
       if (typeof fn === 'function') unsub.push(fn);
     }
     for (const [filter,callback] of [
+      [()=>api.metro.filters.byFilePath('modules/gateway/native/fast_connect.tsx'),trackFastModule],
+      [()=>api.metro.filters.byProps('identifyWebSocket'),trackFastModule],
       [()=>api.metro.filters.byFilePath('modules/gateway/GatewaySocketSingleton.tsx'),moduleSocket],
       [()=>api.metro.filters.byFluxStore('GatewayConnection',true),trackGateway]
     ]) {
@@ -237,7 +318,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   function stop() {
     running = false; attempt = false;
     if (timer !== undefined) quietly(()=>clock.clearInterval(timer));
-    timer = undefined; clear(unsub); clear(patches); quietly(()=>gatewayUnpatch?.());gatewayUnpatch=undefined;socket = gateway = undefined;source='none';status('inactive');
+    timer = undefined; clear(unsub); clear(patches);clear(fastPatches);fastPatched=new WeakMap(); quietly(()=>gatewayUnpatch?.());gatewayUnpatch=undefined;socket = gateway = undefined;source='none';status('inactive');
   }
   function rearm() {
     if (!running) {note('REARM_NOT_RUNNING');return;}
@@ -249,7 +330,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
     refresh();
     const sessions=store('Sessions');
     return [
-      'Device Presence Fixed 1.1.3',
+      'Device Presence Fixed 1.1.4',
       'Plugin: '+(running?'started':'NOT STARTED (enable the plugin)'),
       'Selected: '+choice(),
       'Status: '+lastStatus,
@@ -261,6 +342,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
       'Account platforms: '+accountPlatforms(sessions),
       'IDENTIFY / target: '+stats.identify+' / '+stats.target,
       'RESUME / fast: '+stats.resume+' / '+stats.fast,
+      'Early hooks / calls / changed: '+fastPatches.length+' / '+stats.fastCalls+' / '+stats.fastChanges,
       'Recent events:', ...logs.slice(-8)
     ].join('\n');
   }

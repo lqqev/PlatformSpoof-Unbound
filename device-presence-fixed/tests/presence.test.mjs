@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
-import {createPresence, identifyAs, rewriteArguments, sessionPlatform} from '../src/core.mjs';
+import {createPresence, identifyAs, rewriteArguments, rewriteFastConnectArguments, sessionPlatform} from '../src/core.mjs';
 test('scoped super properties restore even for nested calls and exceptions',()=>{
  const p={browser:'Discord iOS',device:'iPhone',os:'iOS'};
  const helper={getSuperProperties:()=>p,extendSuperProperties:x=>Object.assign(p,x)};
@@ -35,7 +35,7 @@ test('session report is restricted to this socket, never other signed-in devices
  assert.equal(sessionPlatform({},s),'unknown');
 });
 function fixture(){
- let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], statuses=[], listeners={}, timers=new Map(), id=0, time=1000;
+ let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], fastSends=[], statuses=[], listeners={}, timers=new Map(), id=0, time=1000;
  const settings={device:'desktop',pluginId:'test'};
  const properties={browser:'Discord iOS',device:'iPhone'};
  const helper={getSuperProperties:()=>properties,extendSuperProperties:x=>Object.assign(properties,x)};
@@ -47,12 +47,13 @@ function fixture(){
    _doFastConnectIdentify(){connected=true}
  });
  let socket=createSocket();
+ const fastModule={createFastConnectSocket(arg){fastSends.push(arg);return 'native-socket'},identifyWebSocket(arg){fastSends.push(arg)}};
  const stores={GatewayConnection:{getSocket:()=>unavailable?undefined:socket,isConnected:()=>connected},Authentication:{isAuthenticated:()=>auth},SelectedChannel:{getVoiceChannelId:()=>selected},Sessions:{getSessions:()=>({self:{sessionId:'self',clientInfo:{client:platform}},elsewhere:{sessionId:'elsewhere',clientInfo:{client:'web'}}})}};
  const patch=(which,obj,key,fn)=>{const original=obj[key]; const wrapped=function(...args){const ctx={original,args,this:this}; if(which==='instead')return fn(ctx);return original.apply(this,fn(ctx)??args)}; obj[key]=wrapped;return ()=>{if(obj[key]===wrapped)obj[key]=original}};
- const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
+ const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:path.includes('/fast_connect')?fastModule:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
  const clock={now:()=>time,setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
  const controller=createPresence(api,settings,s=>statuses.push(s),clock);
- return {controller,settings,properties,sends,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms}};
+ return {controller,settings,properties,sends,fastSends,fastModule,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms}};
 }
 test('startup, mode changes and rearming never disconnect the gateway',()=>{
  const f=fixture();f.controller.start();
@@ -116,4 +117,32 @@ test('Gateway store connection fallback is supported and diagnostics do not reve
  assert.match(report,/Account platforms: mobile, web/);
  assert.doesNotMatch(report,/elsewhere|sessionId/);
  f.controller.stop();
+});
+
+test('fast-connect options are narrowly changed without touching other fields or non-identify packets',()=>{
+ const p={browser:'Discord iOS',device:'iPhone',os:'iOS',release_channel:'stable'};
+ const input={gatewayOptions:{unexpected:'untouched'},identify:{properties:p,capabilities:9}};
+ const out=rewriteFastConnectArguments([input,'other'],'desktop');
+ assert.equal(out[0].identify.properties.browser,'Discord Client');assert.equal(out[0].identify.properties.device,'Desktop');
+ assert.equal(out[0].identify.properties.os,'iOS');assert.equal(out[0].identify.capabilities,9);assert.equal(out[0].gatewayOptions,input.gatewayOptions);
+ assert.equal(p.browser,'Discord iOS');assert.equal(out[1],'other');
+ const serialized=rewriteFastConnectArguments([JSON.stringify({op:2,d:{properties:p}})],'web');
+ assert.equal(JSON.parse(serialized[0]).d.properties.browser,'Chrome');
+ assert.equal(rewriteFastConnectArguments([{op:6,d:{properties:p}}],'web'),undefined);
+ assert.equal(rewriteFastConnectArguments([{arbitrary:{properties:p}}],'web'),undefined);
+ assert.equal(rewriteFastConnectArguments([input],'mobile'),undefined);
+});
+test('early fast connect exports are patched and restored without initiating a connection',()=>{
+ const f=fixture();f.controller.start();
+ assert.equal(f.fastSends.length,0);assert.equal(f.closes(),0);
+ const payload={identify:{properties:{browser:'Discord iOS',device:'iPhone',os:'iOS'}}};
+ assert.equal(f.fastModule.createFastConnectSocket(payload),'native-socket');
+ assert.equal(f.fastSends[0].identify.properties.browser,'Discord Client');
+ assert.equal(f.properties.browser,'Discord iOS');
+ f.fastModule.identifyWebSocket(payload);
+ assert.equal(f.fastSends[1].identify.properties.device,'Desktop');
+ assert.match(f.controller.diagnostic(),/Early hooks \/ calls \/ changed: 2 \/ 2 \/ 2/);
+ f.controller.stop();f.fastModule.createFastConnectSocket(payload);
+ assert.equal(f.fastSends[2].identify.properties.browser,'Discord iOS');
+ assert.equal(f.closes(),0);
 });
