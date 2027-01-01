@@ -54,24 +54,38 @@ function fixture(){
  const controller=createPresence(api,settings,s=>statuses.push(s),clock);
  return {controller,settings,properties,sends,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes};
 }
-test('startup patches next identify, never forcibly reconnects; manual attempt waits for a call and runs once',()=>{
+test('startup, mode changes and rearming never disconnect the gateway',()=>{
  const f=fixture();f.controller.start();
  assert.equal(f.statuses.at(-1),'reported:mobile');assert.equal(f.closes(),0);
+ f.controller.rearm();f.setVoice('call');f.controller.refresh();assert.equal(f.closes(),0);
  f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord Client');assert.equal(f.properties.browser,'Discord iOS');
- f.setVoice('call');f.controller.requestRetry();assert.equal(f.closes(),0);assert.equal(f.statuses.at(-1),'voice');
- f.setVoice(null);f.controller.refresh();assert.equal(f.closes(),1);
- f.controller.refresh();assert.equal(f.statuses.at(-1),'confirmed:desktop');
- f.setPlatform('mobile');f.controller.refresh(); assert.equal(f.closes(),1);
+ f.setPlatform('desktop');f.controller.refresh();assert.equal(f.statuses.at(-1),'confirmed:desktop');
+ f.setPlatform('mobile');f.settings.device='web';f.listeners.storage();f.controller.rearm();f.send();
+ assert.equal(f.sends.at(-1).properties.browser,'Chrome');assert.equal(f.closes(),0);
  f.controller.stop();f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');assert.equal(f.timers.size,0);
 });
-test('settings persist without reconnect, replacement gateway is discovered, RESUME is never touched, logout fails closed',()=>{
+test('normal relogin reapplies selection even while AuthenticationStore is still false',()=>{
+ const f=fixture();f.controller.start();f.send();f.setPlatform('desktop');f.controller.refresh();
+ f.setAuth(false);f.listeners.LOGOUT();f.replace();f.controller.refresh();
+ f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord Client');
+ f.setAuth(true);f.setPlatform('desktop');f.listeners.CONNECTION_OPEN();
+ assert.equal(f.statuses.at(-1),'confirmed:desktop');assert.equal(f.closes(),0);
+ f.controller.stop();
+});
+test('failed unconfirmed identify pauses the patch; explicit rearm does not disconnect',()=>{
+ const f=fixture();f.controller.start();f.send();
+ f.setAuth(false);f.listeners.LOGOUT();assert.equal(f.settings.paused,true);
+ f.replace();f.controller.refresh();f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');
+ f.setAuth(true);f.controller.rearm();assert.equal(f.settings.paused,false);f.send();
+ assert.equal(f.sends.at(-1).properties.browser,'Discord Client');assert.equal(f.closes(),0);
+ f.controller.stop();
+});
+test('settings persist and a replacement gateway is discovered; RESUME is unchanged',()=>{
  const f=fixture();f.setUnavailable(true);f.controller.start();assert.equal(f.statuses.at(-1),'missing');
  f.setUnavailable(false);f.controller.refresh();f.settings.device='web';f.listeners.storage();
  f.replace();f.controller.refresh();f.send();assert.equal(f.sends.at(-1).properties.browser,'Chrome');
- assert.equal(f.closes(),0);
  f.socket().send(6,{properties:{browser:'Discord iOS',device:'iPhone'}});assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');
- f.listeners.LOGOUT();f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');f.controller.requestRetry();assert.equal(f.closes(),0);
- f.controller.stop();
+ assert.equal(f.closes(),0);f.controller.stop();
 });
 test('bundle loads and exposes settings + start/stop under the expected Unbound globals',()=>{
  const f=fixture(); const values={device:'desktop',diagnostic:'inactive'};let panel,alert;

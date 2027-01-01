@@ -80,8 +80,8 @@ function accountPlatforms(sessions) {
 }
 
 function createPresence(api, settings, onStatus, clock = globalThis) {
-  let running = false, socket, gateway, patches = [], unsub = [], timer, pending = false, lastAttempt = null, retryUntil = 0;
-  let lastStatus = 'inactive', authLost = false, seenAuth = false, gatewayUnpatch, source = 'none', lastSnapshot = '', lastAuth = null;
+  let running = false, socket, gateway, patches = [], unsub = [], timer, attempt = false, paused = false;
+  let lastStatus = 'inactive', gatewayUnpatch, source = 'none', lastSnapshot = '', lastAuth = null;
   const logs = [];
   const note = event => { logs.push(event); if(logs.length>28)logs.shift(); };
   const store = name => quietly(() => api.flux.getStore(name, { lazy: false }));
@@ -94,13 +94,25 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
   };
   function status(s) { if (lastStatus !== s) { lastStatus = s; note('STATUS '+s); quietly(() => onStatus(s)); } }
   const clear = list => { for (const fn of list.splice(0)) quietly(() => fn?.()); };
-  function permitted() {
-    const auth = authenticated();
-    if(auth !== lastAuth){ lastAuth = auth; note('AUTH '+(typeof auth==='boolean'?auth:'unknown')); }
-    if (auth === true) seenAuth = true;
-    if (auth === false && seenAuth) { authLost = true; pending = false; }
-    return auth !== false && !authLost;
+  function suspendIfUnconfirmed() {
+    if (!attempt) return;
+    attempt = false;
+    paused = true;
+    quietly(()=>{settings.paused=true;});
+    note('SAFETY_PAUSE_UNCONFIRMED_IDENTIFY');
   }
+  function observeAuth() {
+    const auth = authenticated();
+    if(auth !== lastAuth){
+      if(lastAuth === true && auth === false) suspendIfUnconfirmed();
+      lastAuth = auth;
+      note('AUTH '+(typeof auth==='boolean'?auth:'unknown'));
+    }
+    return auth;
+  }
+  // A real IDENTIFY can occur while AuthenticationStore is still updating during login.
+  // We never initiate a connection, so never latch off merely because auth was previously false.
+  function mayApply() { return running && !paused && choice() !== 'mobile'; }
   const isGateway = next => !!next && (typeof next.send === 'function' || typeof next._doIdentify === 'function' || typeof next._doFastConnectIdentify === 'function');
   function attach(next, from = 'gateway') {
     if (!isGateway(next) || next === socket) return;
@@ -112,8 +124,10 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
         note(method === '_doIdentify' ? 'IDENTIFY_METHOD' : 'FAST_IDENTIFY_METHOD');
         const properties = find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx', {interop:false,lazy:false})
           ?? quietly(() => api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false}));
-        if (!running || !permitted() || choice() === 'mobile') return original.apply(self,args);
-        note(properties && typeof properties.getSuperProperties==='function' && typeof properties.extendSuperProperties==='function' ? 'SCOPED_PROPERTIES' : 'PROPERTIES_UNAVAILABLE');
+        if (!mayApply()) return original.apply(self,args);
+        const hasProperties=properties && typeof properties.getSuperProperties==='function' && typeof properties.extendSuperProperties==='function';
+        note(hasProperties ? 'SCOPED_PROPERTIES' : 'PROPERTIES_UNAVAILABLE');
+        if(hasProperties)attempt=true;
         return identifyAs(properties, choice(), () => original.apply(self,args));
       }));
       if (typeof remove === 'function') {patches.push(remove);note('HOOK '+method);}
@@ -126,8 +140,9 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
         if (op===6) {note('RESUME (unchanged)');return;}
         if (op!==2) return;
         note('IDENTIFY_PACKET');
-        if (!permitted() || choice()==='mobile') {note('IDENTIFY_ORIGINAL');return;}
+        if (!mayApply()) {note('IDENTIFY_ORIGINAL');return;}
         const nextArgs = quietly(() => rewriteArguments(args, choice()));
+        if(nextArgs)attempt=true;
         note(nextArgs ? 'IDENTIFY_LABEL '+choice() : 'IDENTIFY_UNCHANGED_OR_ALREADY_PATCHED');
         return nextArgs;
       }));
@@ -159,41 +174,31 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
   function tick() {
     if (!running) return;
     discover();
-    if (!permitted()) { status('auth'); return; }
+    const auth=observeAuth();
     const sessions=store('Sessions');
     const server=sessionPlatform(socket,sessions);
     const connected=connection();
     const snapshot=String(connected)+' / '+server+' / '+accountPlatforms(sessions);
     if(snapshot!==lastSnapshot){lastSnapshot=snapshot;note('CONNECTED / PHONE / ACCOUNT: '+snapshot);}
+    if (paused) { status('safety'); return; }
     if (!socket || !patches.length) { status('missing'); return; }
-    if (connected !== true) { status('waiting'); return; }
+    if (connected !== true) { status(auth===false?'auth':'waiting'); return; }
     const desired = choice();
-    if (server === desired) { pending = false; status('confirmed:'+server); return; }
-    if (pending && Date.now()>retryUntil) { pending=false;note('RETRY_EXPIRED'); }
-    if (!pending) { status(server === 'unknown' ? 'unknown' : 'reported:'+server); return; }
-    // Never close a socket if the voice state or authentication state is unknown.
-    const voiceStore = store('SelectedChannel');
-    if (!voiceStore || typeof voiceStore.getVoiceChannelId !== 'function' || authenticated() !== true) { status('blocked'); return; }
-    const voice = quietly(() => voiceStore.getVoiceChannelId());
-    if (voice !== null) { status(voice ? 'voice' : 'blocked'); return; }
-    if (server === 'unknown') { status('unknown'); return; }
-    const ws = [socket.webSocket,socket.ws,socket._ws,socket.socket,socket.webSocket_,socket.ws_,socket._socket].find(v=>v && typeof v.close==='function' && (typeof v.readyState!=='number'||v.readyState===1));
-    if (!ws) { status('blocked'); return; }
-    pending = false;
-    lastAttempt = Date.now(); note('MANUAL_CLOSE_ONCE');
-    status('retrying');
-    try { ws.close(1000,'Device presence changed'); } catch { status('blocked'); }
+    if (server === desired) { attempt = false; status('confirmed:'+server); return; }
+    status(server === 'unknown' ? 'unknown' : 'reported:'+server);
+    // Deliberately passive. No socket.close(), connect(), invalid-session or logout calls.
+
   }
   function refresh() { try{tick();}catch{note('REFRESH_ERROR');status('error');} }
   function start() {
     if (running) return;
-    running = true; authLost = false; seenAuth = false; lastStatus = ''; lastAttempt = null; lastSnapshot='';lastAuth=null; logs.length=0;note('START');
+    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null; logs.length=0;note('START');
     // Discover before scheduling; some iOS runtimes expose timers directly rather than on globalThis.
     refresh();
-    for (const action of ['CONNECTION_OPEN','CONNECTION_RESUMED','SESSIONS_REPLACE','VOICE_STATE_UPDATES','LOGOUT']) {
+    for (const action of ['CONNECTION_OPEN','CONNECTION_RESUMED','SESSIONS_REPLACE','LOGIN_SUCCESS','LOGOUT']) {
       const fn = quietly(() => api.flux.onAction(action, () => {
-        if(['CONNECTION_OPEN','CONNECTION_RESUMED','LOGOUT'].includes(action))note(action);
-        if (action === 'LOGOUT') { authLost = true; pending = false; }
+        if(['CONNECTION_OPEN','CONNECTION_RESUMED','LOGIN_SUCCESS','LOGOUT'].includes(action))note(action);
+        if (action === 'LOGOUT') suspendIfUnconfirmed();
         refresh();
       }));
       if (typeof fn === 'function') unsub.push(fn);
@@ -205,27 +210,30 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
       const fn=quietly(()=>api.metro.onModuleLoaded(filter(),v=>{if(running){callback(v);refresh();}}));
       if(typeof fn==='function')unsub.push(fn);
     }
-    const change = quietly(() => api.storage.onChange(e => e.store === settings.pluginId && (e.key === 'device' || e.key === null), () => { pending = false; note('SETTING '+choice());refresh(); }));
+    const change = quietly(() => api.storage.onChange(e => e.store === settings.pluginId && (e.key === 'device' || e.key === null), () => { attempt = false; note('SETTING '+choice());refresh(); }));
     if (typeof change === 'function') unsub.push(change);
     try{timer = clock.setInterval(refresh,1200);}catch{note('TIMER_UNAVAILABLE');}
   }
   function stop() {
-    running = false; pending = false;
+    running = false; attempt = false;
     if (timer !== undefined) quietly(()=>clock.clearInterval(timer));
     timer = undefined; clear(unsub); clear(patches); quietly(()=>gatewayUnpatch?.());gatewayUnpatch=undefined;socket = gateway = undefined;source='none';status('inactive');
   }
-  function requestRetry() {
-    if (!running || authLost || (lastAttempt !== null && Date.now() - lastAttempt < 15000)) {note('RETRY_NOT_ALLOWED');return;}
-    pending = true;retryUntil=Date.now()+120000;note('RETRY_REQUESTED');refresh();
+  function rearm() {
+    if (!running) {note('REARM_NOT_RUNNING');return;}
+    paused = false;attempt=false;
+    quietly(()=>{settings.paused=false;});
+    note('ARMED_FOR_NEXT_IDENTIFY');refresh();
   }
   function diagnostic() {
     refresh();
     const sessions=store('Sessions');
     return [
-      'Device Presence Fixed 1.1.1',
+      'Device Presence Fixed 1.1.2',
       'Plugin: '+(running?'started':'NOT STARTED (enable the plugin)'),
       'Selected: '+choice(),
       'Status: '+lastStatus,
+      'Safety pause: '+(paused?'on':'off'),
       'Gateway: '+source+' / '+patches.length+' hooks',
       'Connected: '+String(connection() ?? 'unknown'),
       'Authentication: '+String(authenticated() ?? 'unknown'),
@@ -234,33 +242,33 @@ function createPresence(api, settings, onStatus, clock = globalThis) {
       'Recent events:', ...logs.slice(-12)
     ].join('\n');
   }
-  return { start,stop,refresh,requestRetry,diagnostic };
+  return { start,stop,refresh,rearm,diagnostic };
 }
 
 // Runtime UI for Unbound 1.0+.
 const locales = unbound.i18n.createLocales({
-  DEVICE:'Show this phone as', DEVICE_HINT:'Applies to new Gateway identifications. Other signed-in devices are unaffected.',
+  DEVICE:'Show this phone as', DEVICE_HINT:'Applies on the next new Gateway identification. Never forces Discord to reconnect.',
   DESKTOP:'Desktop', WEB:'Web', MOBILE:'Mobile (actual device)', CONSOLE:'Console', VR:'VR (Meta Quest 3)',
-  RETRY:'Reconnect once', RETRY_HINT:'Optional: briefly disconnects Discord. May require signing in again. Waits until voice is idle.',
-  CONFIRM:'Reconnect Discord once? This may require signing in again.',
+  RETRY:'Apply on next identification', RETRY_HINT:'Re-enables a paused patch without disconnecting your account. An existing session cannot be changed immediately.',
   REFRESH:'View diagnostics', REFRESH_HINT:'Shows local Gateway activity and server-reported platforms. No tokens or session IDs.',
   CONF_DESKTOP:'This phone reports Desktop', CONF_WEB:'This phone reports Web', CONF_MOBILE:'This phone reports Mobile', CONF_OTHER:'This phone reports the selected device',
   REPORTED_DESKTOP:'Server still reports Desktop', REPORTED_WEB:'Server still reports Web', REPORTED_MOBILE:'Server still reports Mobile', REPORTED_OTHER:'Server reports a different device',
   MISSING:'Gateway hooks not available yet', WAITING:'Waiting for Discord to connect', UNKNOWN:'Could not verify this phone’s session',
-  BLOCKED:'Reconnect paused: safe connection state unavailable', VOICE:'Reconnect will wait until you leave the voice call', RETRYING:'One reconnect requested',
-  AUTH:'Authentication unavailable. No reconnect attempted.', INACTIVE:'Plugin inactive'
+  SAFETY:'Paused after an unconfirmed identification and authentication loss. Use Apply on next identification to retry.',
+  AUTH:'Waiting for the next login or connection.', INACTIVE:'Plugin inactive'
 });
 const schema = {kind:'settings',properties:{
   device:{kind:'choice',displayAs:'radio',title:'DEVICE',subtitle:'DEVICE_HINT',default:'desktop',options:[{const:'desktop',title:'DESKTOP'},{const:'web',title:'WEB'},{const:'mobile',title:'MOBILE'},{const:'embedded',title:'CONSOLE'},{const:'vr',title:'VR'}]},
   diagnostic:{kind:'string',displayAs:'input',hidden:true,default:'inactive'},
-  retry:{kind:'button',displayAs:'button',title:'RETRY',subtitle:'RETRY_HINT',action:'retry',confirm:'CONFIRM'},
+  paused:{kind:'boolean',displayAs:'switch',hidden:true,default:false},
+  retry:{kind:'button',displayAs:'button',title:'RETRY',subtitle:'RETRY_HINT',action:'retry'},
   refresh:{kind:'button',displayAs:'button',title:'REFRESH',subtitle:'REFRESH_HINT',action:'refresh'}
 }};
 const notices = {
   confDesktop:['CONF_DESKTOP','confirmed:desktop'],confWeb:['CONF_WEB','confirmed:web'],confMobile:['CONF_MOBILE','confirmed:mobile'],
   confOther:['CONF_OTHER','confirmed:embedded','confirmed:vr'],reportDesktop:['REPORTED_DESKTOP','reported:desktop'],reportWeb:['REPORTED_WEB','reported:web'],
   reportMobile:['REPORTED_MOBILE','reported:mobile'],reportOther:['REPORTED_OTHER','reported:embedded','reported:vr'],
-  missing:['MISSING','missing'],waiting:['WAITING','waiting'],unknown:['UNKNOWN','unknown'],blocked:['BLOCKED','blocked'],voice:['VOICE','voice'],retrying:['RETRYING','retrying'],auth:['AUTH','auth'],inactive:['INACTIVE','inactive']
+  missing:['MISSING','missing'],waiting:['WAITING','waiting'],unknown:['UNKNOWN','unknown'],safety:['SAFETY','safety'],auth:['AUTH','auth'],inactive:['INACTIVE','inactive']
 };
 const predicates = {};
 for (const [key,[title,...values]] of Object.entries(notices)) {
@@ -269,8 +277,8 @@ for (const [key,[title,...values]] of Object.entries(notices)) {
 }
 const defined = unbound.storage.define(schema);
 const settings = defined.values;
-const controller = createPresence(unbound, {get device(){return settings.device},pluginId:addon.id}, s=>{if(settings.diagnostic !== s)settings.diagnostic=s;}, {setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:id=>clearInterval(id)});
-const actions = {retry:()=>controller.requestRetry(),refresh:()=>ReactNative.Alert.alert('Device Presence Fixed',controller.diagnostic())};
+const controller = createPresence(unbound, {get device(){return settings.device},get paused(){return settings.paused},set paused(v){settings.paused=v},pluginId:addon.id}, s=>{if(settings.diagnostic !== s)settings.diagnostic=s;}, {setInterval:(fn,ms)=>setInterval(fn,ms),clearInterval:id=>clearInterval(id)});
+const actions = {retry:()=>{controller.rearm();ReactNative.Alert.alert('Device Presence Fixed','Ready for the next new identification. Discord was not disconnected.');},refresh:()=>ReactNative.Alert.alert('Device Presence Fixed',controller.diagnostic())};
 return {SettingsPanel:()=>React.createElement(unbound.ui.SchemaPanel,{settings:defined,messages:locales.messages,useMessages:locales.useMessages,predicates,actions,pluginId:addon.id}),start:controller.start,stop:controller.stop};
 
 }();return this.__plugin;}})
