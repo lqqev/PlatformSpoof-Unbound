@@ -1,0 +1,83 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import fs from 'node:fs';
+import {createPresence, identifyAs, rewriteArguments, sessionPlatform} from '../src/core.mjs';
+test('scoped super properties restore even for nested calls and exceptions',()=>{
+ const p={browser:'Discord iOS',device:'iPhone',os:'iOS'};
+ const helper={getSuperProperties:()=>p,extendSuperProperties:x=>Object.assign(p,x)};
+ assert.throws(()=>identifyAs(helper,'desktop',()=>{
+   assert.deepEqual(p,{browser:'Discord Client',device:'Desktop',os:'iOS'});
+   identifyAs(helper,'web',()=>assert.equal(p.browser,'Chrome'));
+   assert.equal(p.browser,'Discord Client'); throw Error('test');
+ }));
+ assert.deepEqual(p,{browser:'Discord iOS',device:'iPhone',os:'iOS'});
+ assert.equal(identifyAs(helper,'mobile',()=>p.browser),'Discord iOS');
+});
+test('only IDENTIFY browser/device fields change, including legacy keys',()=>{
+ const data={properties:{browser:'Discord iOS',device:'iPhone',os:'iOS',$browser:'Discord iOS',$device:'iPhone'},presence:{status:'online'},capabilities:7};
+ const args=[2,data,'extra'];
+ const [op,out,rest]=rewriteArguments(args,'desktop');
+ assert.equal(op,2); assert.equal(rest,'extra');
+ assert.deepEqual(out.properties,{browser:'Discord Client',device:'Desktop',os:'iOS',$browser:'Discord Client',$device:'Desktop'});
+ assert.equal(data.properties.device,'iPhone'); assert.equal(out.presence,data.presence);
+ const raw=JSON.stringify({op:2,d:data});
+ assert.equal(JSON.parse(rewriteArguments([raw],'web')[0]).d.properties.browser,'Chrome');
+ assert.equal(rewriteArguments([6,data],'desktop'),undefined);
+ assert.equal(rewriteArguments([{op:3,d:data}],'web'),undefined);
+ assert.equal(rewriteArguments(args,'mobile'),undefined);
+ assert.equal(rewriteArguments(['malformed'],'desktop'),undefined);
+});
+test('session report is restricted to this socket, never other signed-in devices',()=>{
+ const s={getSessions:()=>({all:{clientInfo:{client:'desktop'}},elsewhere:{clientInfo:{client:'web'}},self:{client_info:{client:'mobile'}}})};
+ assert.equal(sessionPlatform({sessionId:'self'},s),'mobile');
+ assert.equal(sessionPlatform({sessionId:'absent'},s),'unknown');
+ assert.equal(sessionPlatform({},s),'unknown');
+});
+function fixture(){
+ let platform='mobile', selected=null, auth=true, closes=0, connected=true, unavailable=false, sends=[], statuses=[], listeners={}, timers=new Map(), id=0;
+ const settings={device:'desktop',pluginId:'test'};
+ const properties={browser:'Discord iOS',device:'iPhone'};
+ const helper={getSuperProperties:()=>properties,extendSuperProperties:x=>Object.assign(properties,x)};
+ const createSocket=()=>({
+   sessionId:'self',isSessionEstablished:()=>connected,
+   webSocket:{readyState:1,close(){closes++; socket._doIdentify(); platform=sends.at(-1).properties.browser==='Discord Client'?'desktop':sends.at(-1).properties.browser==='Chrome'?'web':'mobile';}},
+   send(op,data){sends.push(data)},
+   _doIdentify(){this.send(2,{properties:{...properties}})},
+   _doFastConnectIdentify(){connected=true}
+ });
+ let socket=createSocket();
+ const stores={GatewayConnection:{getSocket:()=>unavailable?undefined:socket},Authentication:{isAuthenticated:()=>auth},SelectedChannel:{getVoiceChannelId:()=>selected},Sessions:{getSessions:()=>({self:{sessionId:'self',clientInfo:{client:platform}},elsewhere:{sessionId:'elsewhere',clientInfo:{client:'web'}}})}};
+ const patch=(which,obj,key,fn)=>{const original=obj[key]; const wrapped=function(...args){const ctx={original,args,this:this}; if(which==='instead')return fn(ctx);return original.apply(this,fn(ctx)??args)}; obj[key]=wrapped;return ()=>{if(obj[key]===wrapped)obj[key]=original}};
+ const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
+ const clock={setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
+ const controller=createPresence(api,settings,s=>statuses.push(s),clock);
+ return {controller,settings,properties,sends,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes};
+}
+test('startup patches next identify, never forcibly reconnects; manual attempt waits for a call and runs once',()=>{
+ const f=fixture();f.controller.start();
+ assert.equal(f.statuses.at(-1),'reported:mobile');assert.equal(f.closes(),0);
+ f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord Client');assert.equal(f.properties.browser,'Discord iOS');
+ f.setVoice('call');f.controller.requestRetry();assert.equal(f.closes(),0);assert.equal(f.statuses.at(-1),'voice');
+ f.setVoice(null);f.controller.refresh();assert.equal(f.closes(),1);
+ f.controller.refresh();assert.equal(f.statuses.at(-1),'confirmed:desktop');
+ f.setPlatform('mobile');f.controller.refresh(); assert.equal(f.closes(),1);
+ f.controller.stop();f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');assert.equal(f.timers.size,0);
+});
+test('settings persist without reconnect, replacement gateway is discovered, RESUME is never touched, logout fails closed',()=>{
+ const f=fixture();f.setUnavailable(true);f.controller.start();assert.equal(f.statuses.at(-1),'missing');
+ f.setUnavailable(false);f.controller.refresh();f.settings.device='web';f.listeners.storage();
+ f.replace();f.controller.refresh();f.send();assert.equal(f.sends.at(-1).properties.browser,'Chrome');
+ assert.equal(f.closes(),0);
+ f.socket().send(6,{properties:{browser:'Discord iOS',device:'iPhone'}});assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');
+ f.listeners.LOGOUT();f.send();assert.equal(f.sends.at(-1).properties.browser,'Discord iOS');f.controller.requestRetry();assert.equal(f.closes(),0);
+ f.controller.stop();
+});
+test('bundle loads and exposes settings + start/stop under the expected Unbound globals',()=>{
+ const f=fixture(); const values={device:'desktop',diagnostic:'inactive'};let panel;
+ const unbound={i18n:{createLocales:m=>({messages:m,useMessages(){}})},storage:{define:s=>({schema:s,values}),onChange:()=>()=>{}},flux:{getStore:()=>undefined,onAction:()=>()=>{}},metro:{findByFilePath:()=>undefined},ui:{SchemaPanel:'panel'}};
+ const ctx={unbound,React:{createElement:(type,props)=>(panel={type,props})},addon:{id:'test'},setInterval:()=>1,clearInterval:()=>{}};
+ const wrapper=vm.runInNewContext(fs.readFileSync(new URL('../dist/index.js',import.meta.url),'utf8'),ctx);
+ const plugin=wrapper.__load();assert.equal(wrapper.__load(),plugin);
+ plugin.start();plugin.SettingsPanel();assert.equal(panel.props.settings.values.diagnostic,'missing');assert.equal(typeof panel.props.actions.retry,'function');plugin.stop();
+});

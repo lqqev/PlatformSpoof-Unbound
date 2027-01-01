@@ -1,0 +1,17 @@
+{
+  "id": "lq.device-presence-fixed",
+  "name": "Device Presence Fixed",
+  "description": "Choose the device shown for your existing Discord session.",
+  "authors": [
+    {
+      "name": "LittleStrawberry (original)",
+      "id": "1146860504141283421"
+    }
+  ],
+  "version": "1.1.0",
+  "unbound": {
+    "min": "1.0.0"
+  },
+  "icon": "MonitorIcon",
+  "main": "index.js"
+}

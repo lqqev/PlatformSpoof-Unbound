@@ -1,0 +1,13 @@
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+const core = (await readFile('src/core.mjs','utf8')).replace(/^export /gm,'');
+const ui = await readFile('src/ui.mjs','utf8');
+await mkdir('dist',{recursive:true});
+const bundle = `({__plugin:null,__load(){if(this.__plugin)return this.__plugin;this.__plugin=function(){"use strict";\n${core}\n${ui}\n}();return this.__plugin;}})`;
+await writeFile('dist/index.js',bundle);
+await writeFile('dist/manifest.json',await readFile('manifest.json'));
+const hermesc = process.env.HERMESC || 'hermesc';
+execFileSync(hermesc,['-O','-emit-binary','-out','dist/index.98.hbc','dist/index.js'],{stdio:'inherit'});
+const digest = b=>createHash('sha512').update(b).digest('hex');
+await writeFile('dist/bytecode-digests.json',JSON.stringify({'index.js':{sha512:digest(bundle),bytecode:{'98':digest(await readFile('dist/index.98.hbc'))}}},null,2)+'\n');
