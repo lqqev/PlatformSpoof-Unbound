@@ -165,16 +165,16 @@ test('shared property helper and HTTP headers are never read or written by plugi
  f.controller.stop();
 });
 
-test('only one synchronous native getter result is copied, and subsequent reads remain original',()=>{
+test('native getter is always untouched',()=>{
  const f=fixture();f.controller.start();
  assert.equal(f.helper.getSuperProperties().browser,'Discord iOS');
  f.fastModule.createFastConnectSocket({useGetter:true});
  const got=f.fastSends[0];
- assert.equal(got.first.browser,'Discord Client');assert.equal(got.first.device,'iPhone');
+ assert.equal(got.first.browser,'Discord iOS');assert.equal(got.first.device,'iPhone');
  assert.equal(got.second.browser,'Discord iOS');
  assert.equal(f.helper.getSuperProperties().browser,'Discord iOS');
  assert.equal(f.properties.browser,'Discord iOS');assert.equal(f.sharedActivity()[1],0);
- assert.match(f.controller.diagnostic(),/Getter copies: 1/);
+ f.controller.stop();f.controller.start();assert.match(f.controller.diagnostic(),/saved.*desktop unchanged createFastConnectSocket/);
  f.controller.stop();f.fastModule.createFastConnectSocket({useGetter:true});
  assert.equal(f.fastSends[1].first.browser,'Discord iOS');
 });

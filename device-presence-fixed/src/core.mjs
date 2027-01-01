@@ -161,8 +161,8 @@ export function accountPlatforms(sessions) {
 export function createPresence(api, settings, onStatus, clock = globalThis) {
   let running = false, socket, gateway, patches = [], fastPatches=[], fastPatched=new WeakMap(), unsub = [], timer, attempt = false, paused = false, authFalseSince=null;
   let lastStatus = 'inactive', gatewayUnpatch, source = 'none', lastSnapshot = '', lastAuth = null;
-  let stats={identify:0,target:0,resume:0,fast:0,fastCalls:0,fastChanges:0,copyChanges:0};
-  let lastFastScan=null, propertiesModule, propertyUnpatch, activeFastScope=null, lastFastShape='not called';
+  let stats={identify:0,target:0,resume:0,fast:0,fastCalls:0,fastChanges:0};
+  let lastFastScan=null, lastFastShape='not called';
   const now=()=>typeof clock.now==='function'?clock.now():Date.now();
   const logs = [];
   const note = event => { logs.push(event); if(logs.length>28)logs.shift(); };
@@ -201,28 +201,6 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   // We never initiate a connection, so never latch off merely because auth was previously false.
   function mayApply() { return running && !paused && choice() !== 'mobile'; }
   const isGateway = next => !!next && (typeof next.send === 'function' || typeof next._doIdentify === 'function' || typeof next._doFastConnectIdentify === 'function');
-  function trackProperties(mod) {
-    if(!running||!mod)return;
-    const candidate=typeof mod.getSuperProperties==='function'?mod:mod.default;
-    if(!candidate||candidate===propertiesModule||typeof candidate.getSuperProperties!=='function')return;
-    quietly(()=>propertyUnpatch?.());propertiesModule=candidate;
-    propertyUnpatch=quietly(()=>api.patcher.after(candidate,'getSuperProperties',({result})=>{
-      // Local, copied return value only during the early native identify call.
-      // Never extend/replace shared values, write a cache, or touch an HTTP helper.
-      if(!activeFastScope||!mayApply()||activeFastScope.used||!hasLabels(result))return;
-      const next=rewriteLabelObject(result,activeFastScope.device);
-      if(next===result)return;
-      activeFastScope.used=true;stats.copyChanges++;attempt=true;
-      note('EARLY_GETTER_COPY '+activeFastScope.device);
-      return next;
-    }));
-    note(typeof propertyUnpatch==='function'?'GETTER_COPY_HOOK':'GETTER_COPY_UNAVAILABLE');
-  }
-  function discoverProperties() {
-    if(propertyUnpatch)return;
-    trackProperties(find('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx',{interop:false,lazy:false})
-      ?? quietly(()=>api.metro.findByProps('getSuperProperties','extendSuperProperties',{interop:false,lazy:false})));
-  }
   function trackFastModule(mod) {
     if(!running || !mod)return;
     for(const candidate of [mod,mod.default]) {
@@ -236,13 +214,8 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
           if(!mayApply())return original.apply(self,args);
           const modified=quietly(()=>rewriteFastConnectArguments(args,choice(),method));
           if(modified){stats.fastChanges++;attempt=true;note('EARLY_LABEL '+choice());}
-          // Prefer the explicit options. If labels are built inside Fast Connect,
-          // allow exactly one synchronous getter read to return a cloned browser label.
-          // This scope is removed even if the call throws, and is never held across promises.
-          if(modified)return original.apply(self,modified);
-          discoverProperties();
-          const previous=activeFastScope;activeFastScope={device:choice(),used:false};
-          try{return original.apply(self,args);}finally{activeFastScope=previous;}
+          quietly(()=>{settings.lastFast=choice()+" "+(modified?"changed ":"unchanged ")+lastFastShape;});
+          return original.apply(self,modified||args);
         }));
         if(typeof remove==='function'){keys.add(method);fastPatches.push(remove);note('EARLY_HOOK '+method);}
         else {keys.add(method);note('EARLY_HOOK_FAILED '+method);}
@@ -252,7 +225,6 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   function discoverFast() {
     if(lastFastScan!==null && now()-lastFastScan<5000)return;
     lastFastScan=now();
-    discoverProperties();
     trackFastModule(find('modules/gateway/native/fast_connect.tsx',{interop:false,lazy:false}));
     if(!fastPatches.length)trackFastModule(quietly(()=>api.metro.findByProps('createFastConnectSocket','closeFastConnectSocket',{interop:false,lazy:false})));
     // identifyWebSocket is a named SDK export; use it only if there's an exact matching export.
@@ -334,7 +306,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   function refresh() { try{tick();}catch{note('REFRESH_ERROR');status('error');} }
   function start() {
     if (running) return;
-    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null;authFalseSince=null;lastFastScan=null;lastFastShape='not called';activeFastScope=null;stats={identify:0,target:0,resume:0,fast:0,fastCalls:0,fastChanges:0,copyChanges:0};logs.length=0;note('START');
+    running = true; attempt = false; paused = settings.paused === true; lastStatus = ''; lastSnapshot='';lastAuth=null;authFalseSince=null;lastFastScan=null;lastFastShape='not called';stats={identify:0,target:0,resume:0,fast:0,fastCalls:0,fastChanges:0};logs.length=0;note('START');
     // Discover before scheduling; some iOS runtimes expose timers directly rather than on globalThis.
     refresh();
     for (const action of ['CONNECTION_OPEN','CONNECTION_RESUMED','SESSIONS_REPLACE','LOGIN_SUCCESS','LOGOUT']) {
@@ -346,7 +318,6 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
       if (typeof fn === 'function') unsub.push(fn);
     }
     for (const [filter,callback] of [
-      [()=>api.metro.filters.byFilePath('../discord_common/js/packages/analytics-utils/getSuperProperties.tsx'),trackProperties],
       [()=>api.metro.filters.byFilePath('modules/gateway/native/fast_connect.tsx'),trackFastModule],
       [()=>api.metro.filters.byProps('identifyWebSocket'),trackFastModule],
       [()=>api.metro.filters.byFilePath('modules/gateway/GatewaySocketSingleton.tsx'),moduleSocket],
@@ -362,7 +333,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
   function stop() {
     running = false; attempt = false;
     if (timer !== undefined) quietly(()=>clock.clearInterval(timer));
-    timer = undefined; clear(unsub); clear(patches);clear(fastPatches);fastPatched=new WeakMap();quietly(()=>propertyUnpatch?.());propertyUnpatch=undefined;propertiesModule=undefined;activeFastScope=null; quietly(()=>gatewayUnpatch?.());gatewayUnpatch=undefined;socket = gateway = undefined;source='none';status('inactive');
+    timer = undefined; clear(unsub); clear(patches);clear(fastPatches);fastPatched=new WeakMap(); quietly(()=>gatewayUnpatch?.());gatewayUnpatch=undefined;socket = gateway = undefined;source='none';status('inactive');
   }
   function rearm() {
     if (!running) {note('REARM_NOT_RUNNING');return;}
@@ -374,7 +345,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
     refresh();
     const sessions=store('Sessions');
     return [
-      'Device Presence Fixed 1.1.6',
+      'Device Presence Fixed 1.1.7',
       'Plugin: '+(running?'started':'NOT STARTED (enable the plugin)'),
       'Selected: '+choice(),
       'Mode: browser-only / isolated Fast Connect',
@@ -388,7 +359,7 @@ export function createPresence(api, settings, onStatus, clock = globalThis) {
       'IDENTIFY / target: '+stats.identify+' / '+stats.target,
       'RESUME / fast: '+stats.resume+' / '+stats.fast,
       'Early hooks / calls / changed: '+fastPatches.length+' / '+stats.fastCalls+' / '+stats.fastChanges,
-      'Getter copies: '+stats.copyChanges,
+      "Last Fast Connect (saved): "+(settings.lastFast||"none"),
       'Early call shape: '+lastFastShape,
       'Recent events:', ...logs.slice(-8)
     ].join('\n');
