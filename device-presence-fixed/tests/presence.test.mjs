@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
-import {createPresence, rewriteLabelObject, rewriteArguments, rewriteFastConnectArguments, sessionPlatform} from '../src/core.mjs';
+import {createPresence, rewriteLabelObject, rewriteArguments, rewriteFastConnectArguments, fastShape, sessionPlatform} from '../src/core.mjs';
 test('browser label changes are immutable and do not edit device, OS or shared source properties',()=>{
  const p={browser:'Discord iOS',device:'iPhone',os:'iOS'};
  const changed=rewriteLabelObject(p,'desktop');
@@ -43,13 +43,13 @@ function fixture(){
    _doFastConnectIdentify(){connected=true}
  });
  let socket=createSocket();
- const fastModule={createFastConnectSocket(arg){fastSends.push(arg);return 'native-socket'},identifyWebSocket(arg){fastSends.push(arg)}};
+ const fastModule={createFastConnectSocket(arg){if(arg?.useGetter){fastSends.push({first:helper.getSuperProperties(),second:helper.getSuperProperties()});return 'native-socket';}fastSends.push(arg);return 'native-socket'},identifyWebSocket(arg){fastSends.push(arg)}};
  const stores={GatewayConnection:{getSocket:()=>unavailable?undefined:socket,isConnected:()=>connected},Authentication:{isAuthenticated:()=>auth},SelectedChannel:{getVoiceChannelId:()=>selected},Sessions:{getSessions:()=>({self:{sessionId:'self',clientInfo:{client:platform}},elsewhere:{sessionId:'elsewhere',clientInfo:{client:'web'}}})}};
- const patch=(which,obj,key,fn)=>{const original=obj[key]; const wrapped=function(...args){const ctx={original,args,this:this}; if(which==='instead')return fn(ctx);return original.apply(this,fn(ctx)??args)}; obj[key]=wrapped;return ()=>{if(obj[key]===wrapped)obj[key]=original}};
- const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:path.includes('/fast_connect')?fastModule:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
+ const patch=(which,obj,key,fn)=>{const original=obj[key]; const wrapped=function(...args){const ctx={original,args,this:this}; if(which==='instead')return fn(ctx);if(which==='after'){ctx.result=original.apply(this,args);return fn(ctx)??ctx.result}return original.apply(this,fn(ctx)??args)}; obj[key]=wrapped;return ()=>{if(obj[key]===wrapped)obj[key]=original}};
+ const api={flux:{getStore:name=>stores[name],onAction(name,fn){listeners[name]=fn;return()=>delete listeners[name]}},metro:{findByFilePath(path){return path.includes('getSuperProperties')?helper:path.includes('/fast_connect')?fastModule:unavailable?undefined:{socket}}},patcher:{instead:(...args)=>patch('instead',...args),before:(...args)=>patch('before',...args),after:(...args)=>patch('after',...args)},storage:{onChange(filter,fn){listeners.storage=()=>filter({store:'test',key:'device'})&&fn();return()=>delete listeners.storage}}};
  const clock={now:()=>time,setInterval(fn){timers.set(++id,fn);return id},clearInterval(id){timers.delete(id)}};
  const controller=createPresence(api,settings,s=>statuses.push(s),clock);
- return {controller,settings,properties,sends,fastSends,fastModule,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms},sharedActivity:()=>[sharedReads,sharedWrites]};
+ return {controller,settings,properties,helper,sends,fastSends,fastModule,statuses,listeners,timers,send:()=>socket._doIdentify(),socket:()=>socket,replace:()=>socket=createSocket(),setVoice:x=>selected=x,setAuth:x=>auth=x,setUnavailable:x=>unavailable=x,setPlatform:x=>platform=x,closes:()=>closes,advance:ms=>{time+=ms},sharedActivity:()=>[sharedReads,sharedWrites]};
 }
 test('startup, mode changes and rearming never disconnect the gateway',()=>{
  const f=fixture();f.controller.start();
@@ -126,8 +126,10 @@ test('fast-connect options are narrowly changed without touching other fields or
  assert.equal(JSON.parse(serialized[0]).d.properties.browser,'Chrome');
  assert.equal(rewriteFastConnectArguments([{op:6,d:{properties:p}}],'web'),undefined);
  assert.equal(rewriteFastConnectArguments([{arbitrary:{properties:p}}],'web'),undefined);
- assert.equal(rewriteFastConnectArguments([{superProperties:p,clientProperties:p,headers:{'X-Super-Properties':'original'}}],'web'),undefined);
- assert.equal(rewriteFastConnectArguments([{properties:p}],'web','createFastConnectSocket'),undefined);
+ const opts={superProperties:p,clientProperties:p,headers:{'X-Super-Properties':'original'}};
+ const change=rewriteFastConnectArguments([opts],'web')[0];
+ assert.equal(change.superProperties.browser,'Chrome');assert.equal(change.clientProperties,p);assert.equal(change.headers,opts.headers);assert.equal(p.browser,'Discord iOS');
+ assert.equal(rewriteFastConnectArguments([{properties:p}],'web','createFastConnectSocket')[0].properties.browser,'Chrome');
  assert.equal(rewriteFastConnectArguments([{properties:p}],'web','identifyWebSocket')[0].properties.browser,'Chrome');
  assert.equal(rewriteFastConnectArguments([input],'mobile'),undefined);
 });
@@ -161,4 +163,23 @@ test('shared property helper and HTTP headers are never read or written by plugi
  assert.equal(original.browser,'Discord iOS');
  assert.deepEqual(f.sharedActivity(),[0,0]);
  f.controller.stop();
+});
+
+test('only one synchronous native getter result is copied, and subsequent reads remain original',()=>{
+ const f=fixture();f.controller.start();
+ assert.equal(f.helper.getSuperProperties().browser,'Discord iOS');
+ f.fastModule.createFastConnectSocket({useGetter:true});
+ const got=f.fastSends[0];
+ assert.equal(got.first.browser,'Discord Client');assert.equal(got.first.device,'iPhone');
+ assert.equal(got.second.browser,'Discord iOS');
+ assert.equal(f.helper.getSuperProperties().browser,'Discord iOS');
+ assert.equal(f.properties.browser,'Discord iOS');assert.equal(f.sharedActivity()[1],0);
+ assert.match(f.controller.diagnostic(),/Getter copies: 1/);
+ f.controller.stop();f.fastModule.createFastConnectSocket({useGetter:true});
+ assert.equal(f.fastSends[1].first.browser,'Discord iOS');
+});
+test('fast connect diagnostic includes only known schema labels and argument types, not values',()=>{
+ const shape=fastShape(['not-a-credential',{superProperties:{browser:'Discord iOS',device:'iPhone'},other:'private'}]);
+ assert.match(shape,/a1.superProperties.browser\/device/);
+ assert.doesNotMatch(shape,/Discord iOS|iPhone|private|not-a-credential/);
 });

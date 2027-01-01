@@ -1,6 +1,6 @@
 // Runtime UI for Unbound 1.0+.
 const locales = unbound.i18n.createLocales({
-  DEVICE:'Show this phone as', DEVICE_HINT:'Compatibility mode: only the Gateway browser label changes. Keeps real device, OS and HTTP properties.',
+  DEVICE:'Show this phone as', DEVICE_HINT:'Compatibility mode: changes only a copied browser label during identification. No global property writes or forced reconnect.',
   DESKTOP:'Desktop', WEB:'Web', MOBILE:'Mobile (actual device)', CONSOLE:'Console', VR:'VR (Meta Quest 3)',
   RETRY:'Apply on next identification', RETRY_HINT:'Re-enables a paused patch without disconnecting your account. An existing session cannot be changed immediately.',
   REFRESH:'View diagnostics', REFRESH_HINT:'Shows local Gateway activity and server-reported platforms. No tokens or session IDs.',
